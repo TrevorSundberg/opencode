@@ -14,7 +14,7 @@ use crate::focus::FocusExt;
 use crate::palette::Pal;
 use crate::style::{UI, UI_MED, align_baseline, readable};
 
-const VIRTUAL_LINES: usize = 120;
+pub(super) const VIRTUAL_LINES: usize = 120;
 const STATIC_LINE_KEYS: usize = 2048;
 /// Fixed-stride 6-byte ASCII slots covering `"l-0"`..`"l-2047"` (max 6 bytes each).
 const LINE_KEY_STRIDE: usize = 6;
@@ -45,7 +45,7 @@ static LINE_KEY_STR: &str = match std::str::from_utf8(LINE_KEY_BYTES) { Ok(s) =>
 static LINE_KEY_LENS: [u8; STATIC_LINE_KEYS] = LINE_KEY_DATA.1;
 
 #[inline]
-fn line_key(idx: usize) -> Cow<'static, str> {
+pub(super) fn line_key(idx: usize) -> Cow<'static, str> {
     let table: &'static str = LINE_KEY_STR;
     if let Some(&len) = LINE_KEY_LENS.get(idx)
         && let Some(s) = table.get(idx * LINE_KEY_STRIDE..idx * LINE_KEY_STRIDE + usize::from(len))
