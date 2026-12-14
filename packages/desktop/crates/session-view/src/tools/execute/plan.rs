@@ -136,7 +136,7 @@ pub(super) fn flat_calls_plan(id: &str, payload: &ToolPayload, limit: usize) -> 
 /// a `.truncate_fade()` trigger line.
 const CALL_ARGS_MAX_CHARS: usize = 512;
 
-fn call_args_summary(input: &Value) -> Option<String> {
+pub(in crate::tools) fn call_args_summary(input: &Value) -> Option<String> {
     let obj = input.as_object()?;
     let mut out = String::new();
     let mut used = 0usize;
