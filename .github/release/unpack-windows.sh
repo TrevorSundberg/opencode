@@ -6,7 +6,9 @@
 in=$(posix "$1") work=$(posix "$2")
 mkdir -p "$work"
 for target in windows-arm64 windows-x64 windows-x64-baseline; do
+  tgz="$in/opencode-cli-$target-$OPENCODE_VERSION.tgz"
+  validate_cli_tarball "$tgz" "package/bin/opencode.exe"
   mkdir -p "$work/cli/$target"
-  tar -xzf "$in/opencode-cli-$target-$OPENCODE_VERSION.tgz" -C "$work/cli/$target"
+  tar -xzf "$tgz" -C "$work/cli/$target"
   test -s "$work/cli/$target/package/bin/opencode.exe" || die "Missing opencode.exe for $target"
 done

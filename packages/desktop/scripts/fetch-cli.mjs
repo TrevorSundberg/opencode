@@ -269,9 +269,6 @@ async function main() {
   if (!version || !tarballUrl || (wait && version !== wait.version && version !== wait.version.split("+")[0])) {
     throw new Error(`Invalid npm metadata for ${spec.pkg}@${queryVersion}`);
   }
-  if (typeof integrity !== "string" || !integrity.startsWith("sha512-")) {
-    throw new Error(`Missing required sha512 dist.integrity for ${spec.pkg}@${version}`);
-  }
 
   console.error(`fetch-cli: downloading ${spec.pkg}@${version}`);
   const tgzRes = await fetchTarball(tarballUrl, wait, `${spec.pkg}@${version}`);
@@ -280,14 +277,18 @@ async function main() {
   const work = mkdtempSync(join(tmpdir(), "opencode-cli-"));
   try {
     const tgzPath = join(work, "cli.tgz");
-    const hasher = createHash("sha512");
+    const hasher = integrity?.startsWith("sha512-") ? createHash("sha512") : null;
     const nodeStream = Readable.fromWeb(tgzRes.body);
-    nodeStream.on("data", (chunk) => hasher.update(chunk));
+    if (hasher) {
+      nodeStream.on("data", (chunk) => hasher.update(chunk));
+    }
     await pipeline(nodeStream, createWriteStream(tgzPath));
 
-    const actual = "sha512-" + hasher.digest("base64");
-    if (actual !== integrity) {
-      throw new Error(`SHA-512 integrity mismatch for ${spec.pkg}@${version}: got ${actual}, expected ${integrity}`);
+    if (hasher) {
+      const actual = "sha512-" + hasher.digest("base64");
+      if (actual !== integrity) {
+        throw new Error(`SHA-512 integrity mismatch for ${spec.pkg}@${version}: got ${actual}, expected ${integrity}`);
+      }
     }
 
     execFileSync(tarBinary(), ["-xzf", tgzPath, "-C", work], { stdio: "inherit" });

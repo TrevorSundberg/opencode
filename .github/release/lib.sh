@@ -352,10 +352,111 @@ check_releaser() {
 check_exclusive_revoke_inputs() {
   local name=$1 other=${2:-}
   if { [ -n "${INPUT_BUMP:-}" ] && [ "$INPUT_BUMP" != none ]; } || [ -n "${INPUT_VERSION:-}" ] ||
-     [ -n "${INPUT_STAGING_PERCENTAGE:-}" ] || [ -n "${INPUT_RELEASE_NOTES:-}" ] || [ -n "$other" ] ||
-     { [ -n "${INPUT_TARGET:-}" ] && [ "$INPUT_TARGET" != all ]; }; then
-    die "Do not combine $name with bump, version, staging_percentage, release_notes, target, or another revoke input"
+     [ -n "${INPUT_STAGING_PERCENTAGE:-}" ] || [ -n "${INPUT_RELEASE_NOTES:-}" ] || [ -n "$other" ]; then
+    die "Do not combine $name with bump, version, staging_percentage, release_notes, or another revoke input"
   fi
+}
+
+# validate_cli_tarball <tgz> <expected_bin_path>: strictly validates a CLI npm tarball before unpacking
+# or streaming its binary (bash 3.2 compatible). Allows only regular files and directories under package/,
+# rejects unsafe segments/characters, case/NFD-colliding duplicate entries, and case-insensitive prefix
+# collisions with <expected_bin_path>, and requires exactly 1 regular match for <expected_bin_path>.
+validate_cli_tarball() {
+  local tgz=$1 expected_bin=$2 tar_bin=tar tv_file t_file
+  [ -f "$tgz" ] || die "Missing CLI tarball: $tgz"
+  case "$expected_bin" in
+    package/*) ;;
+    *) die "Invalid expected_bin_path: $expected_bin" ;;
+  esac
+  if [ "$(uname -s)" = Darwin ] && [ -x /usr/bin/tar ]; then tar_bin=/usr/bin/tar; fi
+  tv_file=$(mktemp) || die "Failed to create temporary file"
+  t_file=$(mktemp) || { rm -f "$tv_file"; die "Failed to create temporary file"; }
+  if ! "$tar_bin" -tvzf "$tgz" > "$tv_file" || ! "$tar_bin" -tzf "$tgz" > "$t_file"; then
+    rm -f "$tv_file" "$t_file"
+    die "Failed to inspect CLI tarball: $tgz"
+  fi
+  if ! awk -v expected_path="$expected_bin" -v tgz="$tgz" '
+    function fail(msg) { print "::error::" msg " in " tgz > "/dev/stderr"; bad = 1; exit 1 }
+    FNR == NR { types[FNR] = substr($0, 1, 1); tv_n = FNR; next }
+    {
+      t_n = FNR
+      path = $0
+      t = types[FNR]
+      if (t != "-" && t != "d") fail("Disallowed tar entry type " t ": " path)
+      if (path ~ /[[:cntrl:]]/ || index(path, "\\") > 0 || index(path, ":") > 0 || substr(path, 1, 1) == "/")
+        fail("Unsafe tar path: " path)
+      if (t == "-" && path ~ /\/$/) fail("Regular file ends with slash: " path)
+      norm = path
+      sub(/\/$/, "", norm)
+      if (norm ~ /\/$/) fail("Unsafe trailing slashes: " path)
+      if (norm != "package" && index(norm, "package/") != 1) fail("Tar entry outside package/: " path)
+      if (("/" norm "/") ~ /\/\/|\/\.\.?\//) fail("Unsafe tar path segment: " path)
+      folded = tolower(norm)
+      exp_folded = tolower(expected_path)
+      if (folded in seen) fail("Duplicate or case-colliding tar entry: " path)
+      seen[folded] = t
+      if (index(folded, exp_folded "/") == 1) fail("Prefix-colliding tar entry: " path)
+      if (folded == exp_folded) {
+        if (norm != expected_path) fail("Case-variant CLI binary entry: " path)
+        if (t != "-") fail("Expected regular file for " expected_path ": " path)
+        matches++
+      }
+    }
+    END {
+      if (bad) exit 1
+      if (tv_n == 0 || tv_n != t_n) fail("Invalid or mismatched tar listing counts")
+      if (matches != 1) fail("Expected exactly 1 " expected_path " entry (found " matches + 0 ")")
+      n = split(tolower(expected_path), parts, "/")
+      cur = ""
+      for (i = 1; i < n; i++) {
+        cur = (i == 1) ? parts[i] : cur "/" parts[i]
+        if ((cur in seen) && seen[cur] != "d") fail("Ancestor of " expected_path " is not a directory: " cur)
+      }
+    }
+  ' "$tv_file" "$t_file"; then
+    rm -f "$tv_file" "$t_file"
+    exit 1
+  fi
+  if command -v python3 > /dev/null 2>&1; then
+    if ! python3 - "$t_file" "$expected_bin" "$tgz" <<'PY'
+import sys, unicodedata
+t_file, exp, tgz = sys.argv[1], sys.argv[2], sys.argv[3]
+bad_cats = frozenset({"Cc", "Cf", "Cs", "Co", "Cn"})
+def fold(p): return unicodedata.normalize("NFD", p).casefold()
+exp_f = fold(exp)
+seen = set()
+dirs = {}
+with open(t_file, "r", encoding="utf-8", errors="strict") as f:
+    for line in f:
+        raw = line.rstrip("\n")
+        for ch in raw:
+            if unicodedata.category(ch) in bad_cats:
+                sys.stderr.write(f"::error::Disallowed Unicode character in {tgz}: {raw!r}\n")
+                sys.exit(1)
+        norm = raw[:-1] if raw.endswith("/") else raw
+        fn = fold(norm)
+        if fn in seen:
+            sys.stderr.write(f"::error::Unicode/NFD-colliding tar entry in {tgz}: {raw!r}\n")
+            sys.exit(1)
+        seen.add(fn)
+        if fn.startswith(exp_f + "/"):
+            sys.stderr.write(f"::error::Unicode/NFD prefix-colliding tar entry in {tgz}: {raw!r}\n")
+            sys.exit(1)
+        parts = norm.split("/")
+        for i in range(1, len(parts)):
+            anc = "/".join(parts[:i])
+            af = fold(anc)
+            if af in dirs and dirs[af] != anc:
+                sys.stderr.write(f"::error::Unicode/NFD-colliding parent directory in {tgz}: {anc!r}\n")
+                sys.exit(1)
+            dirs[af] = anc
+PY
+    then
+      rm -f "$tv_file" "$t_file"
+      exit 1
+    fi
+  fi
+  rm -f "$tv_file" "$t_file"
 }
 
 npm_expected_packages() {

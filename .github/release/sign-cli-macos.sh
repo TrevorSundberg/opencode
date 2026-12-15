@@ -8,15 +8,17 @@ in=$1 out=$2
 mkdir -p "$out"
 identity=- timestamp=--timestamp=none
 if ! dry_run; then
-  identity=$(security find-identity -v -p codesigning build.keychain | sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' | head -n 1)
+  identity=$(security find-identity -v -p codesigning build.keychain | sed -n 's/.*"(Developer ID Application:.*)"/\1/p' | head -n 1)
   [ -n "$identity" ] || die "Developer ID Application identity not found"
   timestamp=--timestamp
 fi
 
 export COPYFILE_DISABLE=1
 for target in darwin-arm64 darwin-x64 darwin-x64-baseline; do
+  tgz="$in/opencode-cli-$target-$OPENCODE_VERSION.tgz"
+  validate_cli_tarball "$tgz" "package/bin/opencode"
   work=$(mktemp -d)
-  tar -xzf "$in/opencode-cli-$target-$OPENCODE_VERSION.tgz" -C "$work"
+  tar -xzf "$tgz" -C "$work"
   bin="$work/package/bin/opencode"
   file -b "$bin" | grep -q '^Mach-O' || die "$target is not a Mach-O binary"
   chmod 755 "$bin"

@@ -3,30 +3,77 @@ name: build-desktop
 on:
   workflow_call:
     inputs:
-      os: { required: true, type: string }
-      sha: { required: true, type: string }
-      version: { required: true, type: string }
-      channel: { required: true, type: string }
-      bundle_cli: { required: false, type: boolean, default: false }
-      use_built_cli: { required: false, type: boolean, default: false }
-      cli_x64_digest: { required: false, type: string, default: "" }
-      cli_arm64_digest: { required: false, type: string, default: "" }
-      browser_engine: { required: false, type: boolean, default: false }
-      browser_cef: { required: false, type: boolean, default: false }
-      office_engine: { required: false, type: boolean, default: false }
-      cef_version: { required: false, type: string, default: "" }
-      browser_version: { required: false, type: string, default: "" }
-      browser_release_version: { required: false, type: string, default: "" }
-      office_version: { required: false, type: string, default: "" }
-      office_release_version: { required: false, type: string, default: "" }
-      engine_digest_linux_x64: { required: false, type: string, default: "" }
-      engine_digest_linux_arm64: { required: false, type: string, default: "" }
+      os:
+        required: true
+        type: string
+      sha:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+      channel:
+        required: true
+        type: string
+      cli_x64_digest:
+        required: false
+        type: string
+        default: ""
+      cli_arm64_digest:
+        required: false
+        type: string
+        default: ""
+      browser_engine:
+        required: false
+        type: boolean
+        default: false
+      browser_cef:
+        required: false
+        type: boolean
+        default: false
+      office_engine:
+        required: false
+        type: boolean
+        default: false
+      cef_version:
+        required: false
+        type: string
+        default: ""
+      browser_version:
+        required: false
+        type: string
+        default: ""
+      browser_release_version:
+        required: false
+        type: string
+        default: ""
+      office_version:
+        required: false
+        type: string
+        default: ""
+      office_release_version:
+        required: false
+        type: string
+        default: ""
+      engine_digest_linux_x64:
+        required: false
+        type: string
+        default: ""
+      engine_digest_linux_arm64:
+        required: false
+        type: string
+        default: ""
     outputs:
-      digest_x64: { value: "${{ jobs.build.outputs.digest_x64 }}" }
-      digest_arm64: { value: "${{ jobs.build.outputs.digest_arm64 }}" }
-      digest_update_delta: { value: "${{ jobs.build.outputs.digest_update_delta }}" }
-      linux_pins_x64: { value: "${{ jobs.build.outputs.linux_pins_x64 }}" }
-      linux_pins_arm64: { value: "${{ jobs.build.outputs.linux_pins_arm64 }}" }
+      digest_x64:
+        value: ${{ jobs.build.outputs.digest_x64 }}
+      digest_arm64:
+        value: ${{ jobs.build.outputs.digest_arm64 }}
+      digest_update_delta:
+        value: ${{ jobs.build.outputs.digest_update_delta }}
+      linux_pins_x64:
+        value: ${{ jobs.build.outputs.linux_pins_x64 }}
+      linux_pins_arm64:
+        value: ${{ jobs.build.outputs.linux_pins_arm64 }}
 
 permissions:
   contents: read
@@ -63,7 +110,7 @@ jobs:
           persist-credentials: false
 
       - name: Download built Linux CLI
-        if: inputs.os == 'linux' && inputs.use_built_cli
+        if: inputs.os == 'linux'
         uses: ./.github/release/download
         with:
           pattern: build-cli-linux-${{ matrix.arch }}
@@ -109,7 +156,6 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
           PROFILE: ${{ inputs.channel == 'latest' && 'release-thin' || 'release-quick' }}
-          USE_BUILT_CLI: ${{ inputs.use_built_cli }}
           BUILD_BROWSER: ${{ inputs.browser_engine }}
           BUILD_CEF: ${{ inputs.browser_cef }}
           BUILD_OFFICE: ${{ inputs.office_engine }}
@@ -141,9 +187,7 @@ jobs:
           cargo build --locked -p opencode-desktop --profile "$PROFILE"
           mkdir -p "$RUNNER_TEMP/raw" "$RUNNER_TEMP/out"
           jq -n --arg w "$b_sha" --arg c "$c_sha" --arg o "$o_sha" '{browser_wrapper_sha256: $w, browser_cef_sha256: $c, office_sha256: $o}' > "$RUNNER_TEMP/out/linux-engine-pins.json"
-          if [ "$USE_BUILT_CLI" = true ]; then
-            export OPENCODE_RUNE_CLI_BIN="$RUNNER_TEMP/in-cli/build-cli-linux-$ARCH/opencode"
-          fi
+          export OPENCODE_RUNE_CLI_BIN="$RUNNER_TEMP/in-cli/build-cli-linux-$ARCH/opencode"
           OPENCODE_RUNE_MAX_GLIBC=2.31 OPENCODE_LINUX_REQUIRE_ZST=1 \
             bash apps/desktop/scripts/package-linux.sh "target/$PROFILE/opencode-desktop" "$RUNNER_TEMP/raw"
           stem="$RUNNER_TEMP/raw/OpenCode-Rune-$OPENCODE_RUNE_VERSION-linux-$ARCH"
@@ -170,7 +214,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
           OPENCODE_RUNE_TARGET: ${{ matrix.arch == 'x64' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
           OPENCODE_RUNE_PROFILE: ${{ inputs.channel == 'latest' && 'release' || 'release-thin' }}
-          OPENCODE_RUNE_BUNDLE_CLI: ${{ inputs.bundle_cli && '1' || '0' }}
+          OPENCODE_RUNE_BUNDLE_CLI: "0"
         run: |
           if [ "$ARCH" = x64 ]; then command -v nasm > /dev/null || brew install nasm; fi
           apps/desktop/scripts/set-crate-version.sh "$PWD" "$OPENCODE_RUNE_VERSION"
@@ -195,7 +239,7 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
           WIN_PROFILE: ${{ inputs.channel == 'latest' && 'release' || 'release-thin' }}
-          OPENCODE_RUNE_BUNDLE_CLI: ${{ inputs.bundle_cli && '1' || '0' }}
+          OPENCODE_RUNE_BUNDLE_CLI: "0"
         run: |
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           apps/installer/scripts/package.ps1 -Out "$env:RUNNER_TEMP/stage" -Arch $env:ARCH -Profile $env:WIN_PROFILE -StageOnly

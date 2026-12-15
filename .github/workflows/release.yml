@@ -4,16 +4,18 @@ run-name: "${{ inputs.revoke_engine && format('revoke-engine {0}', inputs.revoke
 # Builds are separated from signing and publishing.
 # - build-* jobs run repository code (`bun run build`, `bun run pack`) with contents: read only and no environment,
 #   secrets, id-token, or caches.
-# - sign-* and publish-* jobs run in the release environment, check out only .github/release/, verify every downloaded
-#   artifact via require-digests: "true", and treat artifacts as data. They never execute repository code.
-# - sign-* and publish-* jobs read their secrets from AWS Secrets Manager: they assume
-#   arn:aws:iam::604439173067:role/github/opencode-release over GitHub OIDC in the release environment. The Azure
-#   trusted signing ids and Apple notary ids are repository variables.
-# - publish-docker runs with packages: write only and gates latest CLI, engine, desktop, and post-release publishes.
-# - publish-cli runs npm publish strictly before minting AWS/Cloudflare credentials, and uploads to R2 with a
-#   30-minute token minted by the token issuer (.github/release/cloudflare-token.sh), not a long-lived token.
-# - plan decides version, channel, target, and npm dist-tag from the event, inputs, and ref; only a dispatch with a
-#   bump or version on dev reaches latest.
+# - sign-* and privileged publish-* jobs run in the release environment, check out only .github/release/, verify every
+#   downloaded artifact via require-digests: "true", and treat artifacts as data. They never execute repository code.
+# - Jobs needing AWS Secrets Manager assume arn:aws:iam::604439173067:role/github/opencode-release over GitHub OIDC in
+#   the release environment. The Azure trusted signing ids and Apple notary ids are repository variables.
+# - Narrower publish jobs drop unused privileges: publish-docker has packages: write only (no OIDC/AWS),
+#   publish-github-release has contents: write only (no OIDC/AWS), and publish-winget / publish-version-pr run outside
+#   the release environment with no OIDC or AWS access.
+# - publish-cli canonicalizes npm tarballs before build-provenance attestation, runs npm publish strictly before
+#   minting AWS/Cloudflare credentials, and uploads to R2 with a 30-minute token minted by the token issuer
+#   (.github/release/cloudflare-token.sh), not a long-lived token.
+# - plan decides version, channel, and npm dist-tag from the event, inputs, and ref; only a dispatch with a bump or
+#   version on dev reaches latest.
 # .github/release/ and this file are the security boundary for releases.
 
 on:
@@ -35,12 +37,6 @@ on:
         description: "Reviewed V2 release notes for CHANGELOG.md and the GitHub release (required with bump or version)"
         required: false
         type: string
-      target:
-        description: "Release scope for dev/dry-run builds (latest requires all; target=desktop injects the attested @dev CLI from npm at sign time)"
-        required: false
-        type: choice
-        default: all
-        options: [all, cli, desktop]
       staging_percentage:
         description: "Staged rollout percentage 0..100 for latest desktop (with version + empty notes, runs set-staging)"
         required: false
@@ -66,7 +62,7 @@ concurrency:
   # never queue behind or block real builds; job-level concurrency serializes publish writes per channel while
   # keeping revoke-engine and revoke-desktop in dedicated locks that publish/set-staging never join or cancel.
   group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.revoke_engine && format('revoke-engine-{0}', github.run_id) || inputs.revoke_desktop && format('revoke-desktop-{0}', github.run_id) || inputs.dry_run && format('dry-run-{0}', github.run_id) || ((inputs.bump == '' || inputs.bump == 'none') && inputs.version != '' && inputs.staging_percentage != '' && inputs.release_notes == '') && 'staging' || (((inputs.bump != '' && inputs.bump != 'none') || inputs.version != '') && 'release' || 'build') }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -85,10 +81,7 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       channel: ${{ steps.plan.outputs.channel }}
       npm_tag: ${{ steps.plan.outputs.npm_tag }}
-      target: ${{ steps.plan.outputs.target }}
       dry_run: ${{ steps.plan.outputs.dry_run }}
-      cli: ${{ steps.plan.outputs.cli }}
-      desktop: ${{ steps.plan.outputs.desktop }}
       node: ${{ steps.plan.outputs.node }}
       release: ${{ steps.plan.outputs.release }}
       staging_percentage: ${{ steps.plan.outputs.staging_percentage }}
@@ -109,7 +102,6 @@ jobs:
           GH_TOKEN: ${{ github.token }} # reads the triggering actor's repository role for stable releases
           INPUT_BUMP: ${{ inputs.bump }}
           INPUT_VERSION: ${{ inputs.version }}
-          INPUT_TARGET: ${{ inputs.target }}
           INPUT_RELEASE_NOTES: ${{ inputs.release_notes }}
           INPUT_STAGING_PERCENTAGE: ${{ inputs.staging_percentage }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
@@ -134,7 +126,7 @@ jobs:
   # Plans sidecar engines on dev and latest releases (all-or-nothing with the rest of the release).
   plan-engines:
     needs: [plan]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.desktop == 'true' && needs.plan.outputs.set_staging != 'true' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.set_staging != 'true' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -170,7 +162,7 @@ jobs:
   # tagged v<version>. Runs git only. Waits for verify, so a stable release is tagged only after the gate passes.
   tag:
     needs: [plan, verify, plan-engines]
-    if: ${{ !cancelled() && !failure() && needs.plan.result == 'success' && needs.plan.outputs.channel == 'latest' && needs.plan.outputs.set_staging != 'true' && (needs.verify.result == 'success' || needs.verify.result == 'skipped') && (needs.plan-engines.result == 'success' || needs.plan-engines.result == 'skipped') }}
+    if: ${{ !cancelled() && !failure() && needs.plan.result == 'success' && needs.plan.outputs.channel == 'latest' && needs.plan.outputs.set_staging != 'true' && needs.verify.result == 'success' && needs.plan-engines.result == 'success' }}
     runs-on: ubuntu-24.04
     # Stable tags are pushed with the release deploy key, the only non-releasers actor the v* tag ruleset admits.
     environment: ${{ needs.plan.outputs.channel == 'latest' && needs.plan.outputs.dry_run != 'true' && 'release' || '' }}
@@ -221,17 +213,14 @@ jobs:
   # verify is skipped outside stable releases, and a skipped job skips every job below it whose condition has no
   # status check, so the jobs below tag check its result.
 
-  # Fetches the models.dev catalog once per run and stages the Windows helper executables (rg.exe, opencode-pty.exe)
-  # so sign-windows-helpers can Authenticode-sign them before build-cli and build-node embed them inside opencode.exe.
-  build-windows-helpers:
+  models-catalog:
     needs: [plan, plan-engines, tag]
-    if: ${{ !cancelled() && !failure() && needs.plan.result == 'success' && needs.plan.outputs.set_staging != 'true' && needs.plan.outputs.cli == 'true' && (needs.plan-engines.result == 'success' || needs.plan-engines.result == 'skipped') && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') }}
+    if: ${{ !cancelled() && !failure() && needs.plan.result == 'success' && needs.plan.outputs.set_staging != 'true' && needs.plan-engines.result == 'success' && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') }}
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     env: *env
     outputs:
       digest: ${{ steps.upload.outputs.digest }}
-      catalog_digest: ${{ steps.upload-catalog.outputs.digest }}
     steps:
       - &checkout
         name: Check out
@@ -242,22 +231,40 @@ jobs:
       - name: Set up Bun
         uses: ./.github/actions/setup-bun
         with:
-          bun-version: 1.4.4
           cache: "false"
-      - name: Fetch models catalog and stage Windows helpers
+      - name: Fetch
         run: |
           mkdir -p "$RUNNER_TEMP/models-catalog"
           bun packages/core/script/update-models-snapshot.ts "$RUNNER_TEMP/models-catalog/api.json"
-          bun packages/cli/script/stage-windows-helpers.ts --outdir="$RUNNER_TEMP/windows-helpers"
-      - id: upload-catalog
-        name: Upload models catalog
+      - id: upload
+        name: Upload
         uses: ./.github/release/upload
         with:
           name: models-catalog
           path: ${{ runner.temp }}/models-catalog
           retention-days: "7"
+
+  # Stages the Windows helper executables (rg.exe, opencode-pty.exe) so sign-windows-helpers can
+  # Authenticode-sign them before build-cli and build-node embed them inside opencode.exe.
+  build-windows-helpers:
+    needs: [plan, plan-engines, tag]
+    if: ${{ !cancelled() && !failure() && needs.plan.result == 'success' && needs.plan.outputs.set_staging != 'true' && needs.plan-engines.result == 'success' && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 10
+    env: *env
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - *checkout
+      - name: Set up Bun
+        uses: ./.github/actions/setup-bun
+        with:
+          bun-version: 1.4.4
+          cache: "false"
+      - name: Stage Windows helpers
+        run: bun packages/cli/script/stage-windows-helpers.ts --outdir="$RUNNER_TEMP/windows-helpers"
       - id: upload
-        name: Upload Windows helpers
+        name: Upload
         uses: ./.github/release/upload
         with:
           name: build-windows-helpers
@@ -267,7 +274,7 @@ jobs:
   # Builds Rune Web (packages/desktop/apps/web) once so build-cli and build-node embed the same Wasm web bundle.
   build-web:
     needs: [plan, plan-engines, tag]
-    if: ${{ !cancelled() && !failure() && needs.plan.result == 'success' && needs.plan.outputs.set_staging != 'true' && (needs.plan-engines.result == 'success' || needs.plan-engines.result == 'skipped') && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') && (needs.plan.outputs.cli == 'true' || needs.plan.outputs.node == 'true') }}
+    if: ${{ !cancelled() && !failure() && needs.plan.result == 'success' && needs.plan.outputs.set_staging != 'true' && needs.plan-engines.result == 'success' && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') }}
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 90
     env:
@@ -321,8 +328,8 @@ jobs:
   # Compiles the CLI for all platforms, packs npm tarballs and Linux archives (splitting macOS/Windows tarballs for
   # OS signing), and on latest packs the OCI image without re-downloading build-cli across VMs.
   build-cli:
-    needs: [plan, tag, build-windows-helpers, sign-windows-helpers, build-web]
-    if: ${{ !cancelled() && !failure() && needs.plan.outputs.cli == 'true' && needs.build-windows-helpers.result == 'success' && needs.sign-windows-helpers.result == 'success' && needs.build-web.result == 'success' && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') }}
+    needs: [plan, tag, models-catalog, sign-windows-helpers, build-web]
+    if: ${{ !cancelled() && !failure() && needs.models-catalog.result == 'success' && needs.sign-windows-helpers.result == 'success' && needs.build-web.result == 'success' && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') }}
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
     env: *env
@@ -346,7 +353,7 @@ jobs:
         with:
           pattern: "{models-catalog,sign-windows-helpers,build-web}"
           digests: >-
-            models-catalog=${{ needs.build-windows-helpers.outputs.catalog_digest }}
+            models-catalog=${{ needs.models-catalog.outputs.digest }}
             sign-windows-helpers=${{ needs.sign-windows-helpers.outputs.digest }}
             build-web=${{ needs.build-web.outputs.digest }}
           require-digests: "true"
@@ -366,14 +373,12 @@ jobs:
         env:
           OPENCODE_MODELS_SNAPSHOT: ${{ runner.temp }}/in/models-catalog/api.json
       - name: Stage Linux desktop CLI binaries
-        if: needs.plan.outputs.desktop == 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/cli-desktop/linux-x64" "$RUNNER_TEMP/cli-desktop/linux-arm64"
           cp -al packages/cli/dist/cli-linux-x64-baseline/bin/opencode "$RUNNER_TEMP/cli-desktop/linux-x64/"
           cp -al packages/cli/dist/cli-linux-arm64/bin/opencode "$RUNNER_TEMP/cli-desktop/linux-arm64/"
       - id: upload-linux-x64
         name: Upload Linux x64 desktop CLI
-        if: needs.plan.outputs.desktop == 'true'
         uses: ./.github/release/upload
         with:
           name: build-cli-linux-x64
@@ -382,7 +387,6 @@ jobs:
           compression-level: "0"
       - id: upload-linux-arm64
         name: Upload Linux arm64 desktop CLI
-        if: needs.plan.outputs.desktop == 'true'
         uses: ./.github/release/upload
         with:
           name: build-cli-linux-arm64
@@ -452,8 +456,8 @@ jobs:
           compression-level: "0"
 
   build-node:
-    needs: [plan, tag, build-windows-helpers, sign-windows-helpers, build-web]
-    if: ${{ !cancelled() && !failure() && needs.plan.outputs.node == 'true' && needs.build-windows-helpers.result == 'success' && needs.sign-windows-helpers.result == 'success' && needs.build-web.result == 'success' && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') }}
+    needs: [plan, tag, models-catalog, sign-windows-helpers, build-web]
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.node == 'true' && needs.models-catalog.result == 'success' && needs.sign-windows-helpers.result == 'success' && needs.build-web.result == 'success' && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:
@@ -488,7 +492,7 @@ jobs:
         with:
           pattern: "{models-catalog,sign-windows-helpers,build-web}"
           digests: >-
-            models-catalog=${{ needs.build-windows-helpers.outputs.catalog_digest }}
+            models-catalog=${{ needs.models-catalog.outputs.digest }}
             sign-windows-helpers=${{ needs.sign-windows-helpers.outputs.digest }}
             build-web=${{ needs.build-web.outputs.digest }}
           require-digests: "true"
@@ -499,7 +503,7 @@ jobs:
         with:
           pattern: "{models-catalog,build-web}"
           digests: >-
-            models-catalog=${{ needs.build-windows-helpers.outputs.catalog_digest }}
+            models-catalog=${{ needs.models-catalog.outputs.digest }}
             build-web=${{ needs.build-web.outputs.digest }}
           require-digests: "true"
           expected-count: "2"
@@ -544,7 +548,7 @@ jobs:
 
   build-engines:
     needs: [plan, plan-engines, tag]
-    if: ${{ !cancelled() && !failure() && needs.plan.outputs.desktop == 'true' && needs.plan.outputs.set_staging != 'true' && needs.plan-engines.result == 'success' && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') && (needs.plan-engines.outputs.browser_engine == 'true' || needs.plan-engines.outputs.office_engine == 'true') }}
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.set_staging != 'true' && needs.plan-engines.result == 'success' && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') && (needs.plan-engines.outputs.browser_engine == 'true' || needs.plan-engines.outputs.office_engine == 'true') }}
     permissions:
       contents: read
     uses: ./.github/workflows/_build-engines.yml
@@ -559,11 +563,10 @@ jobs:
       office_version: ${{ needs.plan-engines.outputs.office_version }}
 
   # macOS and Windows desktop builds start immediately after plan/tag without waiting on build-cli and never bundle
-  # opencode-cli themselves: trusted sign jobs inject either the same-run CLI (target=all) or an attested @dev CLI
-  # fetched from npm (target=desktop).
+  # opencode-cli themselves: trusted sign jobs unconditionally inject the same-run CLI at sign time.
   build-desktop-macos:
     needs: [plan, plan-engines, tag]
-    if: ${{ !cancelled() && !failure() && needs.plan.outputs.desktop == 'true' && needs.plan.outputs.set_staging != 'true' && (needs.plan-engines.result == 'success' || needs.plan-engines.result == 'skipped') && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') }}
+    if: ${{ !cancelled() && !failure() && needs.plan.result == 'success' && needs.plan.outputs.set_staging != 'true' && needs.plan-engines.result == 'success' && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') }}
     permissions:
       contents: read
     uses: ./.github/workflows/_build-desktop.yml
@@ -572,11 +575,10 @@ jobs:
       sha: ${{ needs.tag.outputs.sha || github.sha }}
       version: ${{ needs.plan.outputs.version }}
       channel: ${{ needs.plan.outputs.channel }}
-      bundle_cli: false
 
   build-desktop-windows:
     needs: [plan, plan-engines, tag]
-    if: ${{ !cancelled() && !failure() && needs.plan.outputs.desktop == 'true' && needs.plan.outputs.set_staging != 'true' && (needs.plan-engines.result == 'success' || needs.plan-engines.result == 'skipped') && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') }}
+    if: ${{ !cancelled() && !failure() && needs.plan.result == 'success' && needs.plan.outputs.set_staging != 'true' && needs.plan-engines.result == 'success' && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') }}
     permissions:
       contents: read
     uses: ./.github/workflows/_build-desktop.yml
@@ -585,12 +587,11 @@ jobs:
       sha: ${{ needs.tag.outputs.sha || github.sha }}
       version: ${{ needs.plan.outputs.version }}
       channel: ${{ needs.plan.outputs.channel }}
-      bundle_cli: false
 
   # Linux desktop embeds SHA-256 trust pins for same-run Linux engines and bundles the Linux CLI directly during build.
   build-desktop-linux:
     needs: [plan, plan-engines, tag, build-cli, build-engines]
-    if: ${{ !cancelled() && !failure() && needs.plan.outputs.desktop == 'true' && needs.plan.outputs.set_staging != 'true' && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') && (needs.plan.outputs.cli != 'true' || needs.build-cli.result == 'success') && (needs.build-engines.result == 'success' || needs.build-engines.result == 'skipped') }}
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.set_staging != 'true' && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') && needs.build-cli.result == 'success' && (needs.build-engines.result == 'success' || needs.build-engines.result == 'skipped') }}
     permissions:
       contents: read
     uses: ./.github/workflows/_build-desktop.yml
@@ -599,7 +600,6 @@ jobs:
       sha: ${{ needs.tag.outputs.sha || github.sha }}
       version: ${{ needs.plan.outputs.version }}
       channel: ${{ needs.plan.outputs.channel }}
-      use_built_cli: ${{ needs.plan.outputs.cli == 'true' }}
       cli_x64_digest: ${{ needs.build-cli.outputs.digest_linux_x64 }}
       cli_arm64_digest: ${{ needs.build-cli.outputs.digest_linux_arm64 }}
       browser_engine: ${{ needs.plan-engines.outputs.browser_engine == 'true' }}
@@ -619,7 +619,7 @@ jobs:
   # Signs the Windows helper executables (rg.exe, opencode-pty.exe) before build-cli and build-node embed them.
   sign-windows-helpers:
     needs: [plan, tag, build-windows-helpers]
-    if: ${{ !cancelled() && !failure() && needs.plan.outputs.cli == 'true' && needs.build-windows-helpers.result == 'success' && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') }}
+    if: ${{ !cancelled() && !failure() && needs.build-windows-helpers.result == 'success' && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') }}
     runs-on: windows-2025
     environment: ${{ needs.plan.outputs.dry_run != 'true' && 'release' || '' }}
     permissions:
@@ -683,7 +683,7 @@ jobs:
   # Signs and notarizes the macOS CLI.
   sign-macos:
     needs: [plan, build-cli]
-    if: ${{ !cancelled() && !failure() && needs.plan.outputs.cli == 'true' && needs.build-cli.result == 'success' }}
+    if: ${{ !cancelled() && !failure() && needs.build-cli.result == 'success' }}
     runs-on: macos-26
     timeout-minutes: 90
     environment: ${{ needs.plan.outputs.dry_run != 'true' && 'release' || '' }}
@@ -739,7 +739,7 @@ jobs:
   # Signs the Windows CLI.
   sign-windows:
     needs: [plan, build-cli]
-    if: ${{ !cancelled() && !failure() && needs.plan.outputs.cli == 'true' && needs.build-cli.result == 'success' }}
+    if: ${{ !cancelled() && !failure() && needs.build-cli.result == 'success' }}
     runs-on: windows-2025
     environment: ${{ needs.plan.outputs.dry_run != 'true' && 'release' || '' }}
     permissions:
@@ -880,7 +880,7 @@ jobs:
 
   sign-desktop-macos:
     needs: [plan, build-desktop-macos, build-cli]
-    if: ${{ !cancelled() && !failure() && needs.build-desktop-macos.result == 'success' && (needs.plan.outputs.cli != 'true' || needs.build-cli.result == 'success') }}
+    if: ${{ !cancelled() && !failure() && needs.build-desktop-macos.result == 'success' && needs.build-cli.result == 'success' }}
     runs-on: macos-26
     timeout-minutes: 90
     environment: ${{ needs.plan.outputs.dry_run != 'true' && 'release' || '' }}
@@ -894,8 +894,6 @@ jobs:
     steps:
       - *checkout-release
       - *check-releaser
-      - name: Ensure zstd is installed
-        run: command -v zstd > /dev/null || brew install zstd
       - name: Download macOS desktop bundles
         uses: ./.github/release/download
         with:
@@ -906,7 +904,6 @@ jobs:
           require-digests: "true"
           expected-count: "2"
       - name: Download macOS CLI tarballs for sign-time injection
-        if: needs.plan.outputs.cli == 'true'
         uses: ./.github/release/download
         with:
           pattern: build-npm-macos
@@ -914,12 +911,6 @@ jobs:
           digests: build-npm-macos=${{ needs.build-cli.outputs.npm_macos_digest }}
           require-digests: "true"
           expected-count: "1"
-      - id: fetch-cli
-        name: Fetch attested @dev macOS CLI tarballs
-        if: needs.plan.outputs.cli != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash .github/release/fetch-attested-cli.sh macos "$RUNNER_TEMP/in-cli/build-npm-macos" --github-output
       - *configure-release-role
       - *import-macos-cert
       - name: Sign and notarize desktop (arm64 + x64)
@@ -930,7 +921,6 @@ jobs:
           APPLE_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
           CLI_DIR: ${{ runner.temp }}/in-cli/build-npm-macos
-          CLI_VERSION: ${{ needs.plan.outputs.cli == 'true' && needs.plan.outputs.version || steps.fetch-cli.outputs.version }}
         run: bash .github/release/with-secrets.sh APPLE_NOTARY_KEY=shared/APPLE_NOTARY_KEY -- bash .github/release/sign-macos-bundle.sh --sign-desktop-all "$RUNNER_TEMP/in" "$RUNNER_TEMP/out-arm64" "$RUNNER_TEMP/out-x64" "$CLI_DIR"
       - id: upload-arm64
         name: Upload arm64 desktop
@@ -952,7 +942,7 @@ jobs:
 
   sign-desktop-windows-app:
     needs: [plan, build-desktop-windows, build-cli]
-    if: ${{ !cancelled() && !failure() && needs.build-desktop-windows.result == 'success' && (needs.plan.outputs.cli != 'true' || needs.build-cli.result == 'success') }}
+    if: ${{ !cancelled() && !failure() && needs.build-desktop-windows.result == 'success' && needs.build-cli.result == 'success' }}
     runs-on: windows-2025
     timeout-minutes: 90
     environment: ${{ needs.plan.outputs.dry_run != 'true' && 'release' || '' }}
@@ -972,7 +962,6 @@ jobs:
       - *checkout-release
       - *check-releaser
       - name: Download Windows desktop stages and CLI tarballs
-        if: needs.plan.outputs.cli == 'true'
         uses: ./.github/release/download
         with:
           pattern: "{build-desktop-windows-*,build-npm-windows}"
@@ -982,27 +971,8 @@ jobs:
             build-npm-windows=${{ needs.build-cli.outputs.npm_windows_digest }}
           require-digests: "true"
           expected-count: "3"
-      - name: Download Windows desktop stages
-        if: needs.plan.outputs.cli != 'true'
-        uses: ./.github/release/download
-        with:
-          pattern: build-desktop-windows-*
-          digests: >-
-            build-desktop-windows-x64=${{ needs.build-desktop-windows.outputs.digest_x64 }}
-            build-desktop-windows-arm64=${{ needs.build-desktop-windows.outputs.digest_arm64 }}
-          require-digests: "true"
-          expected-count: "2"
-      - id: fetch-cli
-        name: Fetch attested @dev Windows CLI tarballs
-        if: needs.plan.outputs.cli != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash .github/release/fetch-attested-cli.sh windows "$RUNNER_TEMP/in/build-npm-windows" --github-output
       - name: Unpack Windows desktop
         shell: pwsh
-        env:
-          INJECT_CLI: "true"
-          CLI_VERSION: ${{ needs.plan.outputs.cli == 'true' && needs.plan.outputs.version || steps.fetch-cli.outputs.version }}
         run: .github/release/sign-windows-archive.ps1 -Mode UnpackDesktop
       - *azure-login
       - *azure-sign
@@ -1431,13 +1401,13 @@ jobs:
     needs: [plan, verify, plan-engines, build-cli, build-node, sign-macos, sign-windows, build-engines, sign-engines-macos, sign-engines-windows, verify-engines, build-desktop-linux, sign-desktop-macos, sign-desktop-windows-app, sign-desktop-windows, verify-desktop, desktop-deltas, publish-docker]
     if: >-
       ${{
-        !cancelled() && !failure() && needs.plan.result == 'success' && needs.plan.outputs.cli == 'true' && needs.plan.outputs.set_staging != 'true'
+        !cancelled() && !failure() && needs.plan.result == 'success' && needs.plan.outputs.set_staging != 'true'
         && (needs.plan.outputs.channel != 'latest' || needs.verify.result == 'success')
         && (needs.plan.outputs.release != 'true' || needs.publish-docker.result == 'success')
         && needs.build-cli.result == 'success' && needs.sign-macos.result == 'success' && needs.sign-windows.result == 'success'
         && (needs.plan.outputs.node != 'true' || needs.build-node.result == 'success')
-        && (needs.plan.outputs.desktop != 'true' || (needs.build-desktop-linux.result == 'success' && needs.sign-desktop-macos.result == 'success' && needs.sign-desktop-windows-app.result == 'success' && needs.sign-desktop-windows.result == 'success' && needs.desktop-deltas.result == 'success' && (needs.plan.outputs.dry_run == 'true' || needs.verify-desktop.result == 'success')))
-        && (needs.plan.outputs.desktop != 'true' || (needs.plan-engines.outputs.browser_engine != 'true' && needs.plan-engines.outputs.office_engine != 'true') || (needs.build-engines.result == 'success' && needs.sign-engines-macos.result == 'success' && needs.sign-engines-windows.result == 'success' && (needs.plan.outputs.dry_run == 'true' || needs.verify-engines.result == 'success')))
+        && needs.build-desktop-linux.result == 'success' && needs.sign-desktop-macos.result == 'success' && needs.sign-desktop-windows-app.result == 'success' && needs.sign-desktop-windows.result == 'success' && needs.desktop-deltas.result == 'success' && (needs.plan.outputs.dry_run == 'true' || needs.verify-desktop.result == 'success')
+        && ((needs.plan-engines.outputs.browser_engine != 'true' && needs.plan-engines.outputs.office_engine != 'true') || (needs.build-engines.result == 'success' && needs.sign-engines-macos.result == 'success' && needs.sign-engines-windows.result == 'success' && (needs.plan.outputs.dry_run == 'true' || needs.verify-engines.result == 'success')))
       }}
     runs-on: ubuntu-24.04
     environment: ${{ needs.plan.outputs.dry_run != 'true' && 'release' || '' }}
@@ -1481,9 +1451,9 @@ jobs:
           expected-count: "5"
       - name: Merge verified Node CLI tarballs and archives
         if: needs.plan.outputs.node == 'true'
-        run: |
-          cp "$RUNNER_TEMP"/in-node/build-node-*/npm/*.tgz "$RUNNER_TEMP/in-cli/build-npm/"
-          cp "$RUNNER_TEMP"/in-node/build-node-*/archives/* "$RUNNER_TEMP/in-cli/build-archives/"
+        run: bash .github/release/merge-node-cli.sh "$RUNNER_TEMP/in-node" "$RUNNER_TEMP/in-cli"
+      - name: Canonicalize npm tarballs
+        run: bash .github/release/canonicalize-npm.sh "$RUNNER_TEMP/in-cli/build-npm" "$RUNNER_TEMP/in-cli/sign-macos" "$RUNNER_TEMP/in-cli/sign-windows"
       - name: Attest build provenance
         if: needs.plan.outputs.dry_run != 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -1518,10 +1488,10 @@ jobs:
     needs: [plan, plan-engines, build-engines, sign-engines-macos, sign-engines-windows, verify-engines, build-desktop-linux, sign-desktop-windows, verify-desktop, desktop-deltas, publish-docker, publish-cli]
     if: >-
       ${{
-        !cancelled() && !failure() && needs.plan.outputs.desktop == 'true' && needs.plan.outputs.set_staging != 'true'
+        !cancelled() && !failure() && needs.plan.outputs.set_staging != 'true'
         && (needs.plan-engines.outputs.browser_engine == 'true' || needs.plan-engines.outputs.office_engine == 'true')
         && (needs.plan.outputs.release != 'true' || needs.publish-docker.result == 'success')
-        && (needs.plan.outputs.cli != 'true' || needs.publish-cli.result == 'success')
+        && needs.publish-cli.result == 'success'
         && needs.sign-engines-macos.result == 'success' && needs.sign-engines-windows.result == 'success'
         && (needs.plan.outputs.dry_run == 'true' || needs.verify-engines.result == 'success')
         && needs.sign-desktop-windows.result == 'success' && needs.desktop-deltas.result == 'success'
@@ -1579,10 +1549,10 @@ jobs:
     needs: [plan, plan-engines, build-desktop-linux, sign-desktop-macos, sign-desktop-windows-app, sign-desktop-windows, verify-desktop, desktop-deltas, publish-docker, publish-cli, publish-engines]
     if: >-
       ${{
-        !cancelled() && !failure() && needs.plan.outputs.desktop == 'true' && needs.plan.outputs.set_staging != 'true'
+        !cancelled() && !failure() && needs.plan.outputs.set_staging != 'true'
         && needs.plan-engines.result == 'success'
         && (needs.plan.outputs.release != 'true' || needs.publish-docker.result == 'success')
-        && (needs.plan.outputs.cli != 'true' || needs.publish-cli.result == 'success')
+        && needs.publish-cli.result == 'success'
         && ((needs.plan-engines.outputs.browser_engine != 'true' && needs.plan-engines.outputs.office_engine != 'true') || needs.publish-engines.result == 'success')
         && needs.sign-desktop-windows.result == 'success' && needs.desktop-deltas.result == 'success'
         && (needs.plan.outputs.dry_run == 'true' || needs.verify-desktop.result == 'success')
@@ -1671,6 +1641,11 @@ jobs:
           digests: build-npm=${{ needs.build-cli.outputs.npm_digest }}
           require-digests: "true"
           expected-count: "1"
+      - name: Canonicalize AUR npm tarballs
+        run: |
+          bash .github/release/canonicalize-npm.sh \
+            "$RUNNER_TEMP/in/build-npm/opencode-cli-linux-x64-baseline-$OPENCODE_VERSION.tgz" \
+            "$RUNNER_TEMP/in/build-npm/opencode-cli-linux-arm64-$OPENCODE_VERSION.tgz"
       - *configure-release-role
       - name: Publish
         env: *aws-step
@@ -1795,7 +1770,6 @@ jobs:
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           INPUT_BUMP: ${{ inputs.bump }}
           INPUT_VERSION: ${{ inputs.version }}
-          INPUT_TARGET: ${{ inputs.target }}
           INPUT_STAGING_PERCENTAGE: ${{ inputs.staging_percentage }}
           INPUT_RELEASE_NOTES: ${{ inputs.release_notes }}
           OPENCODE_DRY_RUN: ${{ inputs.dry_run }}
@@ -1821,7 +1795,6 @@ jobs:
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           INPUT_BUMP: ${{ inputs.bump }}
           INPUT_VERSION: ${{ inputs.version }}
-          INPUT_TARGET: ${{ inputs.target }}
           INPUT_STAGING_PERCENTAGE: ${{ inputs.staging_percentage }}
           INPUT_RELEASE_NOTES: ${{ inputs.release_notes }}
           OPENCODE_DRY_RUN: ${{ inputs.dry_run }}

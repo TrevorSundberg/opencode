@@ -1,59 +1,169 @@
 #!/usr/bin/env bash
 # publish-npm.sh <build-npm dir> <signed dir>...: publishes every release tarball to npm with OPENCODE_NPM_TAG.
 # Names, the version and the package set come from this script, never from the tarballs: each tarball's
-# entries and package.json are strictly validated as data and must match. macOS and Windows CLI packages must
-# come from a signed dir.
+# raw gzip/tar stream and package.json are strictly validated as data and must match. macOS and Windows CLI
+# packages must come from a signed dir.
 . "$(dirname "$0")/lib.sh"
 
 npm_dir=$1
 shift
 expected=$(npm_expected_packages "$OPENCODE_CHANNEL")
 
-validate_npm_tarball() {
-  local file=$1 tv_file t_file seen tv_count t_count pkg_count=0 line type path norm
-  tv_file=$(mktemp) || die "Failed to create temporary file"
-  t_file=$(mktemp) || { rm -f "$tv_file"; die "Failed to create temporary file"; }
-  seen=$(mktemp) || { rm -f "$tv_file" "$t_file"; die "Failed to create temporary file"; }
-  tar -tvzf "$file" > "$tv_file" || { rm -f "$tv_file" "$t_file" "$seen"; die "Failed to inspect tarball metadata: $file"; }
-  tar -tzf "$file" > "$t_file" || { rm -f "$tv_file" "$t_file" "$seen"; die "Failed to list tarball entries: $file"; }
-  tv_count=$(wc -l < "$tv_file" | tr -d ' ')
-  t_count=$(wc -l < "$t_file" | tr -d ' ')
-  if [ "$t_count" -eq 0 ] || [ "$t_count" -ne "$tv_count" ]; then
-    rm -f "$tv_file" "$t_file" "$seen"
-    die "Invalid or empty npm tarball: $file"
-  fi
-  while IFS= read -r line <&3 && IFS= read -r path <&4; do
-    type=${line:0:1}
-    case "$type" in
-      -|d) ;;
-      *) rm -f "$tv_file" "$t_file" "$seen"; die "Disallowed tar entry type '$type' in $file: $path" ;;
-    esac
-    case "$path" in
-      /*|\\*|*\\*|*$'\r'*) rm -f "$tv_file" "$t_file" "$seen"; die "Unsafe tar path in $file: $path" ;;
-    esac
-    norm=${path%/}
-    case "$norm" in
-      package|package/*) ;;
-      *) rm -f "$tv_file" "$t_file" "$seen"; die "Tar entry outside package/ in $file: $path" ;;
-    esac
-    case "/$norm/" in
-      *//*|*/./*|*/../*) rm -f "$tv_file" "$t_file" "$seen"; die "Unsafe tar path segment in $file: $path" ;;
-    esac
-    if [ "$norm" = "package/package.json" ]; then
-      [ "$type" = "-" ] || { rm -f "$tv_file" "$t_file" "$seen"; die "package/package.json is not a regular file in $file"; }
-      pkg_count=$((pkg_count + 1))
-    fi
-    printf '%s\n' "$norm" >> "$seen"
-  done 3<"$tv_file" 4<"$t_file"
-  if [ "$pkg_count" -ne 1 ]; then
-    rm -f "$tv_file" "$t_file" "$seen"
-    die "Expected exactly 1 package/package.json in $file (found $pkg_count)"
-  fi
-  if [ "$(LC_ALL=C sort -u "$seen" | wc -l | tr -d ' ')" -ne "$t_count" ]; then
-    rm -f "$tv_file" "$t_file" "$seen"
-    die "Duplicate entry path in npm tarball: $file"
-  fi
-  rm -f "$tv_file" "$t_file" "$seen"
+# Validates a canonical npm .tgz directly at the raw gzip + 512-byte tar stream layer (immune to GNU tar vs
+# node-tar/pacote parser differentials) and writes the single verified package/package.json bytes to stdout.
+read_verified_package_json() {
+  local file=$1
+  python3 - "$file" <<'PY' || die "Strict npm tarball validation failed: $file"
+import sys
+import unicodedata
+import zlib
+
+ZERO_BLOCK = b"\x00" * 512
+MAX_TAR_BYTES = 1024 * 1024 * 1024
+BAD_UNICODE_CATS = frozenset({"Cc", "Cf", "Cs", "Co", "Cn"})
+tgz_path = sys.argv[1]
+
+
+def fail(msg):
+    sys.stderr.write(f"::error::{msg}\n")
+    sys.exit(1)
+
+
+def fold(p):
+    return unicodedata.normalize("NFD", p).casefold()
+
+
+def parse_octal(field, label):
+    s = field.rstrip(b"\x00 ").lstrip(b" ")
+    if not s:
+        return 0
+    if not all(48 <= b <= 55 for b in s):
+        fail(f"Non-octal tar {label} in {tgz_path}: {field!r}")
+    return int(s, 8)
+
+
+def verify_checksum(block):
+    chk_raw = block[148:156].rstrip(b"\x00 ").lstrip(b" ")
+    if not chk_raw or not all(48 <= b <= 55 for b in chk_raw):
+        fail(f"Invalid tar checksum field in {tgz_path}")
+    expected_chk = int(chk_raw, 8)
+    unsigned_sum = sum(block[:148]) + 8 * 32 + sum(block[156:])
+    signed_sum = (
+        sum(b if b < 128 else b - 256 for b in block[:148])
+        + 8 * 32
+        + sum(b if b < 128 else b - 256 for b in block[156:])
+    )
+    if expected_chk != unsigned_sum and expected_chk != signed_sum:
+        fail(f"Tar header checksum mismatch in {tgz_path}")
+
+
+with open(tgz_path, "rb") as f:
+    raw_gz = f.read()
+if not raw_gz:
+    fail(f"Empty tarball: {tgz_path}")
+
+d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+try:
+    raw_tar = d.decompress(raw_gz, MAX_TAR_BYTES + 1)
+    if d.unconsumed_tail or len(raw_tar) > MAX_TAR_BYTES:
+        fail(f"Tarball exceeds maximum uncompressed size in {tgz_path}")
+    raw_tar += d.flush()
+except zlib.error as exc:
+    fail(f"Corrupt gzip stream in {tgz_path}: {exc}")
+if not d.eof or d.unused_data != b"":
+    fail(f"Non-single-member gzip or trailing bytes in {tgz_path}")
+if len(raw_tar) < 1024 or (len(raw_tar) % 512) != 0:
+    fail(f"Invalid tar stream length in {tgz_path}")
+
+n = len(raw_tar)
+offset = 0
+saw_eof = False
+seen_folded = {}
+dir_folded = {}
+pkg_json_bytes = None
+
+while offset < n:
+    block = raw_tar[offset : offset + 512]
+    if block == ZERO_BLOCK:
+        rem = raw_tar[offset:]
+        if rem != b"\x00" * len(rem) or len(rem) < 1024:
+            fail(f"Invalid tar EOF trailer or trailing data after zero block in {tgz_path}")
+        saw_eof = True
+        break
+
+    verify_checksum(block)
+    typeflag = block[156:157]
+    if typeflag not in (b"0", b"5"):
+        fail(f"Disallowed tar typeflag {typeflag!r} in {tgz_path} (expected canonical 0/5 only)")
+    is_dir = typeflag == b"5"
+    size = parse_octal(block[124:136], "size")
+    if is_dir and size != 0:
+        fail(f"Directory entry has non-zero size in {tgz_path}")
+
+    name_b = block[0:100].split(b"\x00", 1)[0]
+    magic = block[257:263]
+    prefix_b = block[345:500].split(b"\x00", 1)[0] if magic in (b"ustar\x00", b"ustar ") else b""
+    try:
+        name_s = name_b.decode("utf-8", "strict")
+        prefix_s = prefix_b.decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        fail(f"Non-UTF-8 tar path in {tgz_path}")
+    raw_path = f"{prefix_s}/{name_s}" if prefix_s else name_s
+
+    offset += 512
+    padded = ((size + 511) // 512) * 512
+    if offset + padded > n:
+        fail(f"Truncated tar member data in {tgz_path}")
+    data = raw_tar[offset : offset + size]
+    if raw_tar[offset + size : offset + padded] != b"\x00" * (padded - size):
+        fail(f"Non-zero tar block padding in {tgz_path}")
+    offset += padded
+
+    if not raw_path or "\x00" in raw_path or "\\" in raw_path or raw_path.startswith("/"):
+        fail(f"Unsafe tar path in {tgz_path}: {raw_path!r}")
+    for ch in raw_path:
+        if unicodedata.category(ch) in BAD_UNICODE_CATS:
+            fail(f"Disallowed Unicode character in {tgz_path}: {raw_path!r}")
+    if is_dir:
+        if raw_path.endswith("//"):
+            fail(f"Unsafe trailing slashes in {tgz_path}: {raw_path!r}")
+        norm = raw_path[:-1] if raw_path.endswith("/") else raw_path
+    else:
+        if raw_path.endswith("/"):
+            fail(f"Regular file ends with slash in {tgz_path}: {raw_path!r}")
+        norm = raw_path
+    parts = norm.split("/")
+    if any(p in ("", ".", "..") for p in parts) or parts[0] != "package":
+        fail(f"Unsafe tar path outside package/ in {tgz_path}: {raw_path!r}")
+
+    folded = fold(norm)
+    if folded in seen_folded:
+        fail(f"Duplicate or case/NFD-colliding tar entry in {tgz_path}: {norm!r}")
+    seen_folded[folded] = (is_dir, norm)
+    if is_dir:
+        dir_folded[folded] = norm
+    elif norm == "package/package.json":
+        pkg_json_bytes = data
+
+if not saw_eof:
+    fail(f"Missing tar EOF zero blocks in {tgz_path}")
+
+for is_dir, norm in seen_folded.values():
+    parts = norm.split("/")
+    for i in range(1, len(parts)):
+        anc = "/".join(parts[:i])
+        anc_f = fold(anc)
+        if anc_f in seen_folded and not seen_folded[anc_f][0]:
+            fail(f"Tar entry '{norm}' is nested under regular file in {tgz_path}")
+        if anc_f in dir_folded and dir_folded[anc_f] != anc:
+            fail(f"Case/NFD-colliding parent directory '{anc}' in {tgz_path}")
+        dir_folded[anc_f] = anc
+
+if pkg_json_bytes is None:
+    fail(f"Missing regular package/package.json in {tgz_path}")
+
+sys.stdout.buffer.write(pkg_json_bytes)
+PY
 }
 
 shopt -s nullglob
@@ -76,8 +186,7 @@ for dir in "$@"; do files+=("$dir"/*.tgz); done
 files+=("$npm_dir"/*.tgz)
 list=$(mktemp) || die "Failed to create temporary file"
 for file in ${files[@]+"${files[@]}"}; do
-  validate_npm_tarball "$file"
-  manifest_tsv=$(tar -xzOf "$file" package/package.json |
+  manifest_tsv=$(read_verified_package_json "$file" |
     jq -ser 'if length != 1 then error("expected single package.json") else .[0] |
       [.name, .version, ((.publishConfig // {}) | keys - ["access"] | length > 0),
        ((.scripts // {}) | (has("preinstall") or has("install") or has("postinstall")))] | @tsv end' | tr -d '\r') ||

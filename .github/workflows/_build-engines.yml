@@ -3,21 +3,46 @@ name: build-engines
 on:
   workflow_call:
     inputs:
-      sha: { required: true, type: string }
-      channel: { required: true, type: string }
-      browser_engine: { required: true, type: boolean }
-      browser_cef: { required: true, type: boolean }
-      cef_version: { required: false, type: string, default: "" }
-      browser_version: { required: false, type: string, default: "" }
-      office_engine: { required: true, type: boolean }
-      office_version: { required: false, type: string, default: "" }
+      sha:
+        required: true
+        type: string
+      channel:
+        required: true
+        type: string
+      browser_engine:
+        required: true
+        type: boolean
+      browser_cef:
+        required: true
+        type: boolean
+      cef_version:
+        required: false
+        type: string
+        default: ""
+      browser_version:
+        required: false
+        type: string
+        default: ""
+      office_engine:
+        required: true
+        type: boolean
+      office_version:
+        required: false
+        type: string
+        default: ""
     outputs:
-      digest_linux_x64: { value: "${{ jobs.build.outputs.digest_linux_x64 }}" }
-      digest_linux_arm64: { value: "${{ jobs.build.outputs.digest_linux_arm64 }}" }
-      digest_macos_arm64: { value: "${{ jobs.build.outputs.digest_macos_arm64 }}" }
-      digest_macos_x64: { value: "${{ jobs.build.outputs.digest_macos_x64 }}" }
-      digest_windows_x64: { value: "${{ jobs.build.outputs.digest_windows_x64 }}" }
-      digest_windows_arm64: { value: "${{ jobs.build.outputs.digest_windows_arm64 }}" }
+      digest_linux_x64:
+        value: ${{ jobs.build.outputs.digest_linux_x64 }}
+      digest_linux_arm64:
+        value: ${{ jobs.build.outputs.digest_linux_arm64 }}
+      digest_macos_arm64:
+        value: ${{ jobs.build.outputs.digest_macos_arm64 }}
+      digest_macos_x64:
+        value: ${{ jobs.build.outputs.digest_macos_x64 }}
+      digest_windows_x64:
+        value: ${{ jobs.build.outputs.digest_windows_x64 }}
+      digest_windows_arm64:
+        value: ${{ jobs.build.outputs.digest_windows_arm64 }}
 
 permissions:
   contents: read

@@ -34,17 +34,17 @@ function Assert-NoReparse([string]$Path) {
 
 function Assert-EngineVersions {
   if ($env:BROWSER_CEF -eq 'true' -or $env:BROWSER_ENGINE -eq 'true') {
-    if ($env:CEF_VERSION -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+    if ($env:CEF_VERSION -notmatch '^[0-9]+\.[0-9]+\.[0-9]+\z') {
       throw "Invalid CEF_VERSION: '$env:CEF_VERSION'"
     }
   }
   if ($env:BROWSER_ENGINE -eq 'true') {
-    if ($env:BROWSER_VERSION -notmatch '^[0-9]+(\.[0-9]+){3}$') {
+    if ($env:BROWSER_VERSION -notmatch '^[0-9]+(\.[0-9]+){3}\z') {
       throw "Invalid BROWSER_VERSION: '$env:BROWSER_VERSION'"
     }
   }
   if ($env:OFFICE_ENGINE -eq 'true') {
-    if ($env:OFFICE_VERSION -notmatch '^[0-9]+(\.[0-9]+){3}$') {
+    if ($env:OFFICE_VERSION -notmatch '^[0-9]+(\.[0-9]+){3}\z') {
       throw "Invalid OFFICE_VERSION: '$env:OFFICE_VERSION'"
     }
   }
@@ -101,95 +101,99 @@ if ($Mode -eq 'PackEngines') {
 }
 
 if ($Mode -eq 'UnpackDesktop') {
-  if ($env:INJECT_CLI -notin @('true', 'false')) {
-    throw "INJECT_CLI must be 'true' or 'false' (got '$env:INJECT_CLI')"
+  $cliVer = $env:OPENCODE_VERSION
+  if ($cliVer -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\z') {
+    throw "Invalid OPENCODE_VERSION: '$cliVer'"
   }
-  $injectCli = $env:INJECT_CLI -eq 'true'
   $cliDir = Join-Path $env:RUNNER_TEMP 'in\build-npm-windows'
-  if ($injectCli -and -not (Test-Path -LiteralPath $cliDir -PathType Container)) {
+  if (-not (Test-Path -LiteralPath $cliDir -PathType Container)) {
     throw "Missing CLI artifact directory: $cliDir"
   }
-  $allowPE = if ($injectCli) { @('opencode-desktop.exe','opencode-desktop.dll') } else { @('opencode-desktop.exe','opencode-desktop.dll','opencode-cli.exe') }
-  $data = if ($injectCli) { @('notification-icon.png','LICENSE','THIRD_PARTY_NOTICES.md') } else { @('opencode-cli.version','notification-icon.png','LICENSE','THIRD_PARTY_NOTICES.md') }
+  $allowPE = @('opencode-desktop.exe','opencode-desktop.dll')
+  $data = @('notification-icon.png','LICENSE','THIRD_PARTY_NOTICES.md')
   $tarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
   foreach ($a in 'x64', 'arm64') {
     $stage = Join-Path $env:RUNNER_TEMP "work\desktop-$a"
     & $PSCommandPath -Mode Unpack -Arch $a -BundleRoot '.' `
       -InputArchive (Join-Path $env:RUNNER_TEMP "in\build-desktop-windows-$a\unsigned-desktop-windows-$a.zip") `
       -StageDir $stage -AllowPE $allowPE -RequireMinStackExe 'opencode-desktop.exe' -AllowData $data -AllowI18n
-    if ($injectCli) {
-      $cliVer = if ($env:CLI_VERSION) { $env:CLI_VERSION } else { $env:OPENCODE_VERSION }
-      if ($cliVer -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
-        throw "Invalid CLI version: '$cliVer'"
+    $cliTarget = if ($a -eq 'x64') { 'x64-baseline' } else { 'arm64' }
+    $tgz = Join-Path $cliDir "opencode-cli-windows-$cliTarget-$cliVer.tgz"
+    if (-not (Test-Path -LiteralPath $tgz -PathType Leaf)) { throw "Missing CLI tarball: $tgz" }
+    # Validate tar metadata and paths before streaming the CLI binary directly to memory (never extract untrusted tarballs to disk).
+    $tvEntries = @(& $tarExe -tvzf $tgz | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($LASTEXITCODE -ne 0 -or $tvEntries.Count -eq 0) { throw "Failed to inspect CLI tarball metadata: $tgz" }
+    $tEntries = @(& $tarExe -tzf $tgz | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($LASTEXITCODE -ne 0 -or $tEntries.Count -ne $tvEntries.Count) { throw "Failed to list CLI tarball paths: $tgz" }
+    $foundCli = $false
+    $seenEntries = [Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    for ($i = 0; $i -lt $tEntries.Count; $i++) {
+      $meta = $tvEntries[$i]
+      $entryPath = $tEntries[$i]
+      if ($meta[0] -notin @('-', 'd')) { throw "Refusing non-regular tar entry in ${tgz}: $meta" }
+      if ($entryPath.StartsWith('/') -or $entryPath.StartsWith('\') -or $entryPath.Contains('\') -or $entryPath.Contains(':')) {
+        throw "Refusing unsafe tar path in ${tgz}: $entryPath"
       }
-      $cliTarget = if ($a -eq 'x64') { 'x64-baseline' } else { 'arm64' }
-      $tgz = Join-Path $cliDir "opencode-cli-windows-$cliTarget-$cliVer.tgz"
-      if (-not (Test-Path -LiteralPath $tgz -PathType Leaf)) { throw "Missing CLI tarball: $tgz" }
-      # Validate tar metadata and paths before streaming the CLI binary directly to memory (never extract untrusted tarballs to disk).
-      $tvEntries = @(& $tarExe -tvzf $tgz | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-      if ($LASTEXITCODE -ne 0 -or $tvEntries.Count -eq 0) { throw "Failed to inspect CLI tarball metadata: $tgz" }
-      $tEntries = @(& $tarExe -tzf $tgz | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-      if ($LASTEXITCODE -ne 0 -or $tEntries.Count -ne $tvEntries.Count) { throw "Failed to list CLI tarball paths: $tgz" }
-      $foundCli = $false
-      $seenEntries = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-      for ($i = 0; $i -lt $tEntries.Count; $i++) {
-        $meta = $tvEntries[$i]
-        $entryPath = $tEntries[$i]
-        if ($meta[0] -notin @('-', 'd')) { throw "Refusing non-regular tar entry in ${tgz}: $meta" }
-        if ($entryPath.StartsWith('/') -or $entryPath.StartsWith('\') -or $entryPath.Contains('\') -or $entryPath.Contains(':')) {
-          throw "Refusing unsafe tar path in ${tgz}: $entryPath"
-        }
-        $norm = $entryPath.TrimEnd('/')
-        $segs = $norm.Split('/')
-        if (($segs -contains '') -or ($segs -contains '.') -or ($segs -contains '..')) {
-          throw "Refusing unsafe tar path segment in ${tgz}: $entryPath"
-        }
-        if ($norm -ne 'package' -and -not $norm.StartsWith('package/')) {
-          throw "Refusing tar entry outside package/ in ${tgz}: $entryPath"
-        }
-        if (-not $seenEntries.Add($norm)) {
-          throw "Duplicate tar entry in ${tgz}: $entryPath"
-        }
-        if ($norm.StartsWith('package/bin/opencode.exe/')) {
-          throw "Refusing prefix-matching tar entry in ${tgz}: $entryPath"
-        }
-        if ($norm -eq 'package/bin/opencode.exe') {
-          if ($meta[0] -ne '-') { throw "Refusing non-regular package/bin/opencode.exe in ${tgz}: $meta" }
-          if ($foundCli) { throw "Duplicate package/bin/opencode.exe entry in $tgz" }
-          $foundCli = $true
-        }
+      foreach ($ch in $entryPath.ToCharArray()) {
+        if ([char]::IsControl($ch)) { throw "Refusing control character in tar path in ${tgz}: $entryPath" }
       }
-      if (-not $foundCli) { throw "Missing package/bin/opencode.exe in $tgz" }
-      $psi = [Diagnostics.ProcessStartInfo]::new($tarExe)
-      $psi.UseShellExecute = $false
-      $psi.RedirectStandardOutput = $true
-      $psi.RedirectStandardError = $true
-      $psi.ArgumentList.Add('--fast-read')
-      $psi.ArgumentList.Add('-xzOf')
-      $psi.ArgumentList.Add($tgz)
-      $psi.ArgumentList.Add('package/bin/opencode.exe')
-      $proc = [Diagnostics.Process]::Start($psi)
-      $ms = [IO.MemoryStream]::new()
-      try {
-        $errTask = $proc.StandardError.ReadToEndAsync()
-        $proc.StandardOutput.BaseStream.CopyTo($ms)
-        $proc.WaitForExit()
-        $errText = $errTask.GetAwaiter().GetResult()
-        if ($proc.ExitCode -ne 0) { throw "Failed to stream opencode.exe from $tgz (exit $($proc.ExitCode)): $errText" }
-        $b = $ms.ToArray()
-      } finally {
-        $ms.Dispose()
-        $proc.Dispose()
+      if ($meta[0] -eq '-' -and $entryPath.EndsWith('/')) {
+        throw "Refusing regular file ending with slash in ${tgz}: $entryPath"
       }
-      if ($b.Length -lt 0x100) { throw "Truncated injected CLI PE from $tgz" }
-      $off = [BitConverter]::ToInt32($b, 0x3C)
-      if ($off -lt 0 -or ($off + 104) -gt $b.Length -or [BitConverter]::ToUInt32($b, $off) -ne 0x00004550) { throw "Invalid injected CLI PE header from $tgz" }
-      $expectedMachine = if ($a -eq 'arm64') { [uint16]0xAA64 } else { [uint16]0x8664 }
-      $machine = [BitConverter]::ToUInt16($b, $off + 4); $optMagic = [BitConverter]::ToUInt16($b, $off + 24)
-      if ($machine -ne $expectedMachine -or $optMagic -ne 0x20B) { throw "Injected CLI PE arch/magic mismatch for $a (machine=0x$($machine.ToString('x4')) magic=0x$($optMagic.ToString('x')))" }
-      [IO.File]::WriteAllBytes((Join-Path $stage 'opencode-cli.exe'), $b)
-      [IO.File]::WriteAllText((Join-Path $stage 'opencode-cli.version'), "$cliVer`n", [Text.UTF8Encoding]::new($false))
+      if ($entryPath.EndsWith('//')) {
+        throw "Refusing unsafe trailing slashes in ${tgz}: $entryPath"
+      }
+      $norm = $entryPath.TrimEnd('/')
+      $segs = $norm.Split('/')
+      if (($segs -contains '') -or ($segs -contains '.') -or ($segs -contains '..')) {
+        throw "Refusing unsafe tar path segment in ${tgz}: $entryPath"
+      }
+      if ($norm -ne 'package' -and -not $norm.StartsWith('package/')) {
+        throw "Refusing tar entry outside package/ in ${tgz}: $entryPath"
+      }
+      if (-not $seenEntries.Add($norm)) {
+        throw "Duplicate or case-colliding tar entry in ${tgz}: $entryPath"
+      }
+      if ($norm.StartsWith('package/bin/opencode.exe/', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing prefix-matching tar entry in ${tgz}: $entryPath"
+      }
+      if ($norm.Equals('package/bin/opencode.exe', [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ($norm -cne 'package/bin/opencode.exe') { throw "Refusing case-variant CLI entry in ${tgz}: $entryPath" }
+        if ($meta[0] -ne '-') { throw "Refusing non-regular package/bin/opencode.exe in ${tgz}: $meta" }
+        if ($foundCli) { throw "Duplicate package/bin/opencode.exe entry in $tgz" }
+        $foundCli = $true
+      }
     }
+    if (-not $foundCli) { throw "Missing package/bin/opencode.exe in $tgz" }
+    $psi = [Diagnostics.ProcessStartInfo]::new($tarExe)
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.ArgumentList.Add('--fast-read')
+    $psi.ArgumentList.Add('-xzOf')
+    $psi.ArgumentList.Add($tgz)
+    $psi.ArgumentList.Add('package/bin/opencode.exe')
+    $proc = [Diagnostics.Process]::Start($psi)
+    $ms = [IO.MemoryStream]::new()
+    try {
+      $errTask = $proc.StandardError.ReadToEndAsync()
+      $proc.StandardOutput.BaseStream.CopyTo($ms)
+      $proc.WaitForExit()
+      $errText = $errTask.GetAwaiter().GetResult()
+      if ($proc.ExitCode -ne 0) { throw "Failed to stream opencode.exe from $tgz (exit $($proc.ExitCode)): $errText" }
+      $b = $ms.ToArray()
+    } finally {
+      $ms.Dispose()
+      $proc.Dispose()
+    }
+    if ($b.Length -lt 0x100) { throw "Truncated injected CLI PE from $tgz" }
+    $off = [BitConverter]::ToInt32($b, 0x3C)
+    if ($off -lt 0 -or ($off + 104) -gt $b.Length -or [BitConverter]::ToUInt32($b, $off) -ne 0x00004550) { throw "Invalid injected CLI PE header from $tgz" }
+    $expectedMachine = if ($a -eq 'arm64') { [uint16]0xAA64 } else { [uint16]0x8664 }
+    $machine = [BitConverter]::ToUInt16($b, $off + 4); $optMagic = [BitConverter]::ToUInt16($b, $off + 24)
+    if ($machine -ne $expectedMachine -or $optMagic -ne 0x20B) { throw "Injected CLI PE arch/magic mismatch for $a (machine=0x$($machine.ToString('x4')) magic=0x$($optMagic.ToString('x')))" }
+    [IO.File]::WriteAllBytes((Join-Path $stage 'opencode-cli.exe'), $b)
+    [IO.File]::WriteAllText((Join-Path $stage 'opencode-cli.version'), "$cliVer`n", [Text.UTF8Encoding]::new($false))
   }
   return
 }

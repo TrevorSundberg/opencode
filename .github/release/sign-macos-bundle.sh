@@ -58,19 +58,14 @@ if [ "${1:-}" = --sign-engines ]; then
 fi
 
 if [ "${1:-}" = --sign-desktop-all ]; then
-  in_root=${2:?} out_arm64=${3:?} out_x64=${4:?} cli_dir=${5:-}
+  in_root=${2:?} out_arm64=${3:?} out_x64=${4:?} cli_dir=${5:?}
   command -v zstd > /dev/null || die "zstd is required on PATH"
   [[ "${OPENCODE_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || die "Invalid OPENCODE_VERSION: ${OPENCODE_VERSION:-}"
-  cli_version=${CLI_VERSION:-$OPENCODE_VERSION}
-  [[ "$cli_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || die "Invalid CLI_VERSION: $cli_version"
-  cli_arm64="" cli_x64=""
-  if [ -n "$cli_dir" ]; then
-    cli_arm64="$cli_dir/opencode-cli-darwin-arm64-$cli_version.tgz"
-    cli_x64="$cli_dir/opencode-cli-darwin-x64-baseline-$cli_version.tgz"
-  fi
-  CLI_VERSION="$cli_version" bash "$0" --sign-desktop arm64 "$in_root/build-desktop-macos-arm64" "$out_arm64" "$cli_arm64" &
+  cli_arm64="$cli_dir/opencode-cli-darwin-arm64-$OPENCODE_VERSION.tgz"
+  cli_x64="$cli_dir/opencode-cli-darwin-x64-baseline-$OPENCODE_VERSION.tgz"
+  bash "$0" --sign-desktop arm64 "$in_root/build-desktop-macos-arm64" "$out_arm64" "$cli_arm64" &
   pid_arm64=$!
-  CLI_VERSION="$cli_version" bash "$0" --sign-desktop x64 "$in_root/build-desktop-macos-x64" "$out_x64" "$cli_x64" &
+  bash "$0" --sign-desktop x64 "$in_root/build-desktop-macos-x64" "$out_x64" "$cli_x64" &
   pid_x64=$!
   rc=0
   wait "$pid_arm64" || rc=$?
@@ -79,11 +74,9 @@ if [ "${1:-}" = --sign-desktop-all ]; then
 fi
 
 if [ "${1:-}" = --sign-desktop ]; then
-  arch=${2:?} in=${3:?} out=${4:?} cli_tgz=${5:-}
+  arch=${2:?} in=${3:?} out=${4:?} cli_tgz=${5:?}
   command -v zstd > /dev/null || die "zstd is required on PATH"
   [[ "${OPENCODE_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || die "Invalid OPENCODE_VERSION: ${OPENCODE_VERSION:-}"
-  cli_version=${CLI_VERSION:-$OPENCODE_VERSION}
-  [[ "$cli_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || die "Invalid CLI_VERSION: $cli_version"
   mkdir -p "$out"
   if [ "${OPENCODE_CHANNEL:-dev}" = latest ]; then
     app_name="OpenCode" bundle_id="ai.opencode.desktop"
@@ -101,8 +94,6 @@ if [ "${1:-}" = --sign-desktop ]; then
       'Contents/Frameworks/Squirrel.framework/Versions/A/Squirrel' \
       'Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt')
   fi
-  extra_args=()
-  [ -z "$cli_tgz" ] || extra_args+=(--inject-cli-tgz "$cli_tgz" --cli-version "$cli_version")
   bash "$0" --input "$in/unsigned-desktop-macos-$arch.zip" --bundle "$app_name.app" \
     --arch "$arch" --bundle-id "$bundle_id" --executable "$app_name" --version "$OPENCODE_VERSION" \
     --entitlements "$release_dir/entitlements/desktop.plist" \
@@ -110,12 +101,13 @@ if [ "${1:-}" = --sign-desktop ]; then
     --macho-allowlist "$desktop_macho_allowlist" \
     --out "$out/opencode-desktop-mac-$arch.zip" \
     --tar-zst-out "$out/opencode-desktop-mac-$arch.tar.zst" \
-    --dmg-out "$out/opencode-desktop-mac-$arch.dmg" ${extra_args[@]+"${extra_args[@]}"}
+    --dmg-out "$out/opencode-desktop-mac-$arch.dmg" \
+    --inject-cli-tgz "$cli_tgz"
   exit 0
 fi
 
 input="" bundle="" arch="" out="" tar_zst_out="" dmg_out="" bundle_id="" executable="" version="" entitlements="" cli_entitlements=""
-embed_framework="" split_wrapper_out="" macho_allowlist="" inject_cli_tgz="" cli_version=""
+embed_framework="" split_wrapper_out="" macho_allowlist="" inject_cli_tgz=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --input) input=$2; shift 2 ;;
@@ -133,7 +125,6 @@ while [ $# -gt 0 ]; do
     --split-wrapper-out) split_wrapper_out=$2; shift 2 ;;
     --macho-allowlist) macho_allowlist=$2; shift 2 ;;
     --inject-cli-tgz) inject_cli_tgz=$2; shift 2 ;;
-    --cli-version) cli_version=$2; shift 2 ;;
     *) die "Unknown sign-macos-bundle.sh option: $1" ;;
   esac
 done
@@ -145,64 +136,128 @@ expected_cpu=$([ "$arch" = arm64 ] && echo arm64 || echo x86_64)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-check_zip_safety() {
-  python3 - "$1" "$2" <<'PY' || die "Unsafe zip archive: $1"
-import posixpath, sys, zipfile
-zpath, root = sys.argv[1], sys.argv[2].rstrip("/")
+# Strictly validates an untrusted macOS bundle zip under APFS case/NFD-insensitive equivalence
+# and extracts it in 3 safe phases (directories, O_NOFOLLOW regular files, verified symlinks last)
+# without calling /usr/bin/ditto -x -k.
+extract_zip_safely() {
+  python3 - "$1" "$2" "$3" <<'PY' || die "Unsafe zip archive: $1"
+import os, posixpath, shutil, sys, unicodedata, zipfile
+
+zpath, dest, root = sys.argv[1], sys.argv[2], sys.argv[3].rstrip("/")
+BAD_CATS = frozenset({"Cc", "Cf", "Cs", "Co", "Cn"})
+
+
+def fold(p):
+    return unicodedata.normalize("NFD", p).casefold()
+
+
+def check_chars(s, label):
+    if not s or "\\" in s or "\x00" in s or s.startswith("/"):
+        sys.exit(f"unsafe {label}: {s!r}")
+    for ch in s:
+        if unicodedata.category(ch) in BAD_CATS:
+            sys.exit(f"disallowed Unicode U+{ord(ch):04X} in {label}: {s!r}")
+
+
 with zipfile.ZipFile(zpath) as zf:
     infos = zf.infolist()
     if not infos:
         sys.exit("empty zip")
-    seen = set()
-    all_norms = []
-    symlinks = {}
+
+    seen_folded = {}
+    dir_folded = {}
+    dirs = []
+    regs = []
+    symlinks = []
+    symlinks_folded = {}
+    regs_folded = set()
+    root_folded = fold(root)
+
     for info in infos:
         fn = info.filename
-        if "\\" in fn or "\x00" in fn or fn.startswith("/"):
-            sys.exit(f"unsafe path: {fn}")
-        norm = fn.rstrip("/")
+        check_chars(fn, "path")
+        ftype = (info.external_attr >> 16) & 0o170000
+        if ftype not in (0, 0o100000, 0o040000, 0o120000):
+            sys.exit(f"disallowed file type {oct(ftype)}: {fn}")
+
+        is_dir = (ftype == 0o040000) or (ftype == 0 and fn.endswith("/"))
+        is_symlink = ftype == 0o120000
+        if is_dir:
+            if fn.endswith("//"):
+                sys.exit(f"unsafe trailing slashes: {fn}")
+            norm = fn[:-1] if fn.endswith("/") else fn
+        else:
+            if fn.endswith("/"):
+                sys.exit(f"non-directory entry ends with slash: {fn}")
+            norm = fn
+
         parts = norm.split("/")
         if any(p in ("", ".", "..") for p in parts):
             sys.exit(f"unsafe segment: {fn}")
-        if norm in seen:
-            sys.exit(f"duplicate entry: {fn}")
-        seen.add(norm)
-        ftype = (info.external_attr >> 16) & 0o170000
-        if fn.startswith("__MACOSX/") or fn == "__MACOSX":
-            if ftype not in (0, 0o100000, 0o040000):
+
+        if fold(parts[0]) == "__macosx":
+            if is_symlink or ftype not in (0, 0o100000, 0o040000):
                 sys.exit(f"disallowed __MACOSX entry type {oct(ftype)}: {fn}")
             continue
-        if norm != root and not norm.startswith(root + "/"):
+
+        nf = fold(norm)
+        if nf != root_folded and not nf.startswith(root_folded + "/"):
             sys.exit(f"outside bundle root '{root}': {fn}")
-        if ftype not in (0, 0o100000, 0o040000, 0o120000):
-            sys.exit(f"disallowed file type {oct(ftype)}: {fn}")
-        all_norms.append(norm)
-        if ftype == 0o120000:
-            target = zf.read(info).decode("utf-8", "strict")
-            if not target or target.startswith("/") or "\\" in target or "\x00" in target:
-                sys.exit(f"disallowed symlink target: {fn} -> {target}")
-            if ".framework/" not in norm:
+        if parts[0] != root:
+            sys.exit(f"mismatched bundle root casing '{parts[0]}' (expected '{root}'): {fn}")
+
+        if nf in seen_folded:
+            sys.exit(f"duplicate or case/NFD-colliding entry: '{fn}' collides with '{seen_folded[nf]}'")
+        seen_folded[nf] = norm
+
+        if is_symlink:
+            try:
+                target = zf.read(info).decode("utf-8", "strict")
+            except UnicodeDecodeError:
+                sys.exit(f"non-UTF-8 symlink target: {fn}")
+            check_chars(target, "symlink target")
+            if not any(fold(p).endswith(".framework") for p in parts[:-1]):
                 sys.exit(f"disallowed symlink outside framework: {fn} -> {target}")
-            symlinks[norm] = target
+            symlinks.append((norm, target))
+            symlinks_folded[nf] = (norm, target)
+        elif is_dir:
+            dirs.append((norm, info))
+            dir_folded[nf] = norm
+        else:
+            regs.append((norm, info))
+            regs_folded.add(nf)
 
-    # Reject any entry nested under a symlink entry (prevents ditto writing through an extracted symlink).
-    for norm in all_norms:
-        cur = posixpath.dirname(norm)
-        while cur and cur != ".":
-            if cur in symlinks:
-                sys.exit(f"entry traverses symlink '{cur}': {norm}")
-            nxt = posixpath.dirname(cur)
-            if nxt == cur:
+    if not seen_folded:
+        sys.exit("no bundle entries in zip")
+
+    # Reject any entry traversing a symlink or regular file, or conflicting implicit parent dir casing (under fold).
+    for norm in seen_folded.values():
+        parts = norm.split("/")
+        for i in range(1, len(parts)):
+            anc = "/".join(parts[:i])
+            af = fold(anc)
+            if af in symlinks_folded:
+                sys.exit(f"entry traverses symlink '{symlinks_folded[af][0]}': {norm}")
+            if af in regs_folded:
+                sys.exit(f"entry nested under regular file '{anc}': {norm}")
+            if af in dir_folded and dir_folded[af] != anc:
+                sys.exit(f"case/NFD-colliding parent directory '{anc}' vs '{dir_folded[af]}'")
+            dir_folded[af] = anc
+
+    # Resolve every symlink target component-by-component under fold(p); every step must stay inside
+    # the symlink's own innermost .framework directory.
+    for link_path, target in symlinks:
+        lparts = link_path.split("/")
+        fw_idx = -1
+        for idx in range(len(lparts) - 2, -1, -1):
+            if fold(lparts[idx]).endswith(".framework"):
+                fw_idx = idx
                 break
-            cur = nxt
-
-    # Resolve every symlink target component-by-component against archive symlinks; every step must stay
-    # inside the symlink's own .framework directory.
-    for link_path, target in symlinks.items():
-        fw_idx = link_path.rfind(".framework/")
-        fw_root = link_path[:fw_idx + len(".framework")]
-        fw_parts = fw_root.split("/")
-        cur_parts = posixpath.dirname(link_path).split("/")
+        if fw_idx < 0:
+            sys.exit(f"disallowed symlink outside framework: {link_path} -> {target}")
+        fw_parts = lparts[: fw_idx + 1]
+        fw_folded = [fold(p) for p in fw_parts]
+        cur_parts = lparts[:-1]
         pending = list(reversed(target.split("/")))
         hops = 0
         while pending:
@@ -215,16 +270,68 @@ with zipfile.ZipFile(zpath) as zf:
                 cur_parts.pop()
             else:
                 cur_parts.append(seg)
-                joined = "/".join(cur_parts)
-                if joined in symlinks:
+                joined_f = fold("/".join(cur_parts))
+                if joined_f in symlinks_folded:
                     hops += 1
                     if hops > 16:
                         sys.exit(f"symlink cycle/depth exceeded: {link_path} -> {target}")
                     cur_parts.pop()
-                    for part in reversed(symlinks[joined].split("/")):
+                    for part in reversed(symlinks_folded[joined_f][1].split("/")):
                         pending.append(part)
-            if len(cur_parts) < len(fw_parts) or cur_parts[:len(fw_parts)] != fw_parts:
+            cur_folded = [fold(p) for p in cur_parts]
+            if len(cur_folded) < len(fw_folded) or cur_folded[: len(fw_folded)] != fw_folded:
                 sys.exit(f"escaping symlink: {link_path} -> {target}")
+
+    # 3-phase safe extraction: (1) directories, (2) O_NOFOLLOW regular files, (3) verified symlinks last.
+    os.makedirs(dest, exist_ok=True)
+    dest_real = os.path.realpath(dest)
+
+    def ensure_real_dir(parts):
+        cur = dest_real
+        for part in parts:
+            cur = os.path.join(cur, part)
+            if os.path.lexists(cur):
+                if os.path.islink(cur) or not os.path.isdir(cur):
+                    sys.exit(f"refusing to traverse non-directory or symlink during extraction: {cur}")
+            else:
+                os.mkdir(cur, 0o755)
+        return cur
+
+    # Phase 1: directories
+    dirs.sort(key=lambda item: (item[0].count("/"), item[0]))
+    for norm, _info in dirs:
+        ensure_real_dir(norm.split("/"))
+
+    # Phase 2: regular files (O_CREAT | O_EXCL | O_NOFOLLOW)
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    regs.sort(key=lambda item: item[0])
+    for norm, info in regs:
+        parts = norm.split("/")
+        parent = ensure_real_dir(parts[:-1])
+        out_path = os.path.join(parent, parts[-1])
+        if os.path.lexists(out_path):
+            sys.exit(f"refusing to overwrite existing path: {out_path}")
+        fd = os.open(out_path, open_flags, 0o644)
+        try:
+            with os.fdopen(fd, "wb") as out_f, zf.open(info, "r") as in_f:
+                shutil.copyfileobj(in_f, out_f, 1024 * 1024)
+        except Exception:
+            if os.path.lexists(out_path):
+                os.unlink(out_path)
+            raise
+        perm = (info.external_attr >> 16) & 0o777
+        if perm:
+            os.chmod(out_path, perm)
+
+    # Phase 3: verified symlinks last
+    symlinks.sort(key=lambda item: item[0])
+    for norm, target in symlinks:
+        parts = norm.split("/")
+        parent = ensure_real_dir(parts[:-1])
+        out_path = os.path.join(parent, parts[-1])
+        if os.path.lexists(out_path):
+            sys.exit(f"refusing to overwrite existing path with symlink: {out_path}")
+        os.symlink(target, out_path)
 PY
 }
 
@@ -275,10 +382,8 @@ check_plist() {
   fi
 }
 
-check_zip_safety "$input" "$bundle"
 mkdir -p "$work/in"
-/usr/bin/ditto -x -k --norsrc "$input" "$work/in"
-rm -rf "$work/in/__MACOSX"
+extract_zip_safely "$input" "$work/in" "$bundle"
 target="$work/in/$bundle"
 [ -d "$target" ] && [ ! -L "$target" ] && [ "$(find "$work/in" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" = 1 ] ||
   die "Archive $input must contain exactly one top-level directory '$bundle'"
@@ -287,44 +392,8 @@ if [ -n "$inject_cli_tgz" ]; then
   [ -f "$inject_cli_tgz" ] || die "Missing --inject-cli-tgz archive: $inject_cli_tgz"
   [ ! -e "$target/Contents/Resources/opencode-cli" ] ||
     die "Bundle already contains Contents/Resources/opencode-cli when injecting CLI"
-  stamp_cli_ver=${cli_version:-${CLI_VERSION:-$OPENCODE_VERSION}}
-  [[ "$stamp_cli_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || die "Invalid CLI version: $stamp_cli_ver"
-  /usr/bin/tar -tvzf "$inject_cli_tgz" > "$work/cli.tv" || die "Failed to inspect CLI tarball metadata: $inject_cli_tgz"
-  /usr/bin/tar -tzf "$inject_cli_tgz" > "$work/cli.t" || die "Failed to list CLI tarball paths: $inject_cli_tgz"
-  cli_tv_n=$(wc -l < "$work/cli.tv" | tr -d ' ')
-  cli_t_n=$(wc -l < "$work/cli.t" | tr -d ' ')
-  [ "$cli_t_n" -gt 0 ] && [ "$cli_t_n" -eq "$cli_tv_n" ] || die "Invalid or empty CLI tarball: $inject_cli_tgz"
-  : > "$work/cli.seen"
-  cli_matches=0
-  while IFS= read -r cli_meta <&3 && IFS= read -r cli_path <&4; do
-    cli_type=${cli_meta:0:1}
-    case "$cli_type" in
-      -|d) ;;
-      *) die "Disallowed tar entry type '$cli_type' in $inject_cli_tgz: $cli_path" ;;
-    esac
-    case "$cli_path" in
-      /*|\\*|*\\*|*$'\r'*) die "Unsafe tar path in $inject_cli_tgz: $cli_path" ;;
-    esac
-    cli_norm=${cli_path%/}
-    case "$cli_norm" in
-      package|package/*) ;;
-      *) die "Tar entry outside package/ in $inject_cli_tgz: $cli_path" ;;
-    esac
-    case "/$cli_norm/" in
-      *//*|*/./*|*/../*) die "Unsafe tar path segment in $inject_cli_tgz: $cli_path" ;;
-    esac
-    case "$cli_norm" in
-      package/bin/opencode/*) die "Disallowed prefix-matching tar entry in $inject_cli_tgz: $cli_path" ;;
-      package/bin/opencode)
-        [ "$cli_type" = "-" ] || die "package/bin/opencode is not a regular file in $inject_cli_tgz"
-        cli_matches=$((cli_matches + 1))
-        ;;
-    esac
-    printf '%s\n' "$cli_norm" >> "$work/cli.seen"
-  done 3<"$work/cli.tv" 4<"$work/cli.t"
-  [ "$cli_matches" -eq 1 ] || die "Expected exactly 1 package/bin/opencode entry in $inject_cli_tgz (found $cli_matches)"
-  [ "$(LC_ALL=C sort -u "$work/cli.seen" | wc -l | tr -d ' ')" -eq "$cli_t_n" ] ||
-    die "Duplicate entry path in CLI tarball: $inject_cli_tgz"
+  [[ "${OPENCODE_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || die "Invalid OPENCODE_VERSION: ${OPENCODE_VERSION:-}"
+  validate_cli_tarball "$inject_cli_tgz" "package/bin/opencode"
   mkdir -p "$target/Contents/Resources"
   /usr/bin/tar -xzqOf "$inject_cli_tgz" package/bin/opencode > "$work/opencode-cli"
   [ -s "$work/opencode-cli" ] || die "Empty opencode binary in $inject_cli_tgz"
@@ -333,7 +402,7 @@ if [ -n "$inject_cli_tgz" ]; then
   cli_cpu=$(lipo -archs "$work/opencode-cli")
   [ "$cli_cpu" = "$expected_cpu" ] || die "Injected CLI arch '$cli_cpu', expected '$expected_cpu'"
   mv "$work/opencode-cli" "$target/Contents/Resources/opencode-cli"
-  printf '%s\n' "$stamp_cli_ver" > "$target/Contents/Resources/opencode-cli.version"
+  printf '%s\n' "$OPENCODE_VERSION" > "$target/Contents/Resources/opencode-cli.version"
 fi
 
 if [ "$bundle" = "OpenCode Browser Engine.app" ]; then
@@ -372,10 +441,8 @@ embedded_dest="" fw_src=""
 if [ -n "$embed_framework" ]; then
   [ -f "$embed_framework" ] || die "Missing --embed-framework zip: $embed_framework"
   fw_name="Chromium Embedded Framework.framework"
-  check_zip_safety "$embed_framework" "$fw_name"
   mkdir -p "$work/fw_in"
-  /usr/bin/ditto -x -k --norsrc "$embed_framework" "$work/fw_in"
-  rm -rf "$work/fw_in/__MACOSX"
+  extract_zip_safely "$embed_framework" "$work/fw_in" "$fw_name"
   fw_src="$work/fw_in/$fw_name"
   [ -d "$fw_src" ] && [ ! -L "$fw_src" ] && [ "$(find "$work/fw_in" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" = 1 ] ||
     die "Embedded framework zip must hold exactly $fw_name"
@@ -389,7 +456,7 @@ fi
 
 identity=- timestamp=--timestamp=none keychain_args=()
 if ! dry_run; then
-  identity=$(security find-identity -v -p codesigning build.keychain | sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' | head -n 1)
+  identity=$(security find-identity -v -p codesigning build.keychain | sed -n 's/.*"(Developer ID Application:.*)"/\1/p' | head -n 1)
   [ -n "$identity" ] || die "Developer ID Application identity not found in build.keychain"
   timestamp=--timestamp
   keychain_args=(--keychain build.keychain)

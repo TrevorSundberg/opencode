@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# plan-release.sh: decides version, channel, target and npm dist-tag from the event, ref and dispatch inputs
-# (INPUT_BUMP, INPUT_VERSION, INPUT_STAGING_PERCENTAGE, INPUT_DRY_RUN, INPUT_TARGET) only, and writes them to $GITHUB_OUTPUT.
+# plan-release.sh: decides version, channel and npm dist-tag from the event, ref and dispatch inputs
+# (INPUT_BUMP, INPUT_VERSION, INPUT_STAGING_PERCENTAGE, INPUT_DRY_RUN) only, and writes them to $GITHUB_OUTPUT.
 # Nothing here reads repository files.
 #
-#   schedule or dispatch on dev                        -> dev      0.0.0-dev-<run>   npm tag dev, target all|cli|desktop
-#   dispatch on dev with bump/version + release_notes  -> latest   x.y.z             npm tag latest, desktop, releasers only (target=all)
+#   schedule or dispatch on dev                        -> dev      0.0.0-dev-<run>   npm tag dev
+#   dispatch on dev with bump/version + release_notes  -> latest   x.y.z             npm tag latest, releasers only
 #   dispatch on dev with version + staging_percentage  -> latest   x.y.z             set_staging=true (no builds; updates rollout on live latest row)
-#   pull_request or dispatch with dry_run=true         -> pr       0.0.0-pr-<run>    target all|cli|desktop, dry run (no release env)
+#   dispatch with dry_run=true                         -> pr       0.0.0-pr-<run>    dry run (no release env)
 #
 # Stable releases are limited to the GitHub logins listed in lib.sh:check_releaser (case-insensitive).
 . "$(dirname "$0")/lib.sh"
@@ -17,14 +17,6 @@ raw_bump=${raw_bump//[[:space:]]/}
 case "$raw_bump" in
   "" | major | minor | patch) ;;
   *) die "Invalid bump: $raw_bump (expected none, major, minor, or patch)" ;;
-esac
-
-raw_target=${INPUT_TARGET:-all}
-raw_target=${raw_target//[[:space:]]/}
-[ -n "$raw_target" ] || raw_target=all
-case "$raw_target" in
-  all | cli | desktop) ;;
-  *) die "Invalid target: $raw_target (expected all, cli, or desktop)" ;;
 esac
 
 raw_staging=${INPUT_STAGING_PERCENTAGE:-}
@@ -41,7 +33,6 @@ if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$GITHUB_REF" = refs/heads/
   [ "${INPUT_DRY_RUN:-false}" != true ] && [ -n "${INPUT_VERSION:-}" ] && [ -n "$raw_staging" ] &&
   [ -z "$raw_bump" ] && [ -z "${raw_notes//[[:space:]]/}" ]; then
   check_releaser
-  [ "$raw_target" = all ] || die "target=$raw_target cannot be combined with set-staging"
   version=$INPUT_VERSION
   if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || [[ "$version" == 0.0.0-* ]]; then
     die "Invalid release version: $version"
@@ -50,10 +41,7 @@ if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$GITHUB_REF" = refs/heads/
     echo "version=$version"
     echo "channel=latest"
     echo "npm_tag=latest"
-    echo "target=all"
     echo "dry_run=false"
-    echo "cli=false"
-    echo "desktop=false"
     echo "node=false"
     echo "release=false"
     echo "staging_percentage=$staging_percentage"
@@ -70,7 +58,6 @@ else
   case "$GITHUB_EVENT_NAME:$GITHUB_REF:$versioned" in
     schedule:refs/heads/dev:false | workflow_dispatch:refs/heads/dev:false) channel="dev" ;;
     workflow_dispatch:refs/heads/dev:true) channel="latest" ;;
-    pull_request:*:false) channel="pr" ;;
     *) die "$GITHUB_EVENT_NAME on $GITHUB_REF cannot publish (versioned: $versioned)" ;;
   esac
 fi
@@ -80,7 +67,6 @@ if [ "$channel" != latest ] && [ "$staging_percentage" != 100 ]; then
 fi
 
 if [ "$channel" = latest ]; then
-  [ "$raw_target" = all ] || die "Stable releases require target=all (got $raw_target)"
   [ -n "${raw_notes//[[:space:]]/}" ] || die "Stable releases need release notes; generate them with ./script/release.ts --print"
   check_releaser
 fi
@@ -127,16 +113,12 @@ if [ "$channel" = latest ]; then
   [ "$failed" = false ] || exit 1
 fi
 
-# What each channel + target builds and publishes.
-case "$channel:$raw_target" in
-  latest:all)  npm_tag=latest cli=true  desktop=true  node=false release=true ;;
-  dev:all)     npm_tag=dev    cli=true  desktop=true  node=true  release=false ;;
-  dev:cli)     npm_tag=dev    cli=true  desktop=false node=true  release=false ;;
-  dev:desktop) npm_tag=dev    cli=false desktop=true  node=false release=false ;;
-  pr:all)      npm_tag=pr     cli=true  desktop=true  node=true  release=true ;;
-  pr:cli)      npm_tag=pr     cli=true  desktop=false node=true  release=false ;;
-  pr:desktop)  npm_tag=pr     cli=false desktop=true  node=false release=false ;;
-  *) die "Unsupported channel/target: $channel:$raw_target" ;;
+# What each channel builds and publishes (every build run builds both CLI and Desktop).
+case "$channel" in
+  latest) npm_tag=latest node=false release=true ;;
+  dev)    npm_tag=dev    node=true  release=false ;;
+  pr)     npm_tag=pr     node=true  release=true ;;
+  *) die "Unsupported channel: $channel" ;;
 esac
 dry_run=false
 if [ "$channel" = pr ]; then dry_run=true; fi
@@ -145,10 +127,7 @@ if [ "$channel" = pr ]; then dry_run=true; fi
   echo "version=$version"
   echo "channel=$channel"
   echo "npm_tag=$npm_tag"
-  echo "target=$raw_target"
   echo "dry_run=$dry_run"
-  echo "cli=$cli"
-  echo "desktop=$desktop"
   echo "node=$node"
   echo "release=$release"
   echo "staging_percentage=$staging_percentage"

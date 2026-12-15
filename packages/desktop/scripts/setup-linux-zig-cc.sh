@@ -123,13 +123,13 @@ if [ "$archive_ready" != "1" ]; then
   stage=$(mktemp -d "$cache_root/.zig-download.XXXXXXXX")
   download_path="$stage/$archive"
   sources=(
-    "https://ziglang.freetls.fastly.net/${archive}"
-    "https://pkg.hexops.org/zig/${archive}"
     "https://ziglang.org/download/${zig_ver}/${archive}"
+    "https://pkg.hexops.org/zig/${archive}"
     "https://zigmirror.hryx.net/zig/${archive}"
     "https://zig.linus.dev/zig/${archive}"
     "https://zig.squirl.dev/${archive}"
     "https://zig.mirror.mschae23.de/zig/${archive}"
+    "https://ziglang.freetls.fastly.net/${archive}"
     "https://zig.tilok.dev/${archive}"
     "https://zig-mirror.tsimnet.eu/zig/${archive}"
     "https://zigmirror.com/${archive}"
