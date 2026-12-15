@@ -1213,13 +1213,12 @@ jobs:
         run: bash .github/release/publish-desktop.sh --publish "$RUNNER_TEMP/in"
 
   publish-ecosystem:
-    needs: [plan, tag, build-cli, sign-macos, sign-windows, build-desktop-linux, sign-desktop-macos, sign-desktop-windows, publish-docker, publish-cli, publish-engines, publish-desktop]
+    needs: [plan, build-cli, sign-macos, sign-windows, build-desktop-linux, sign-desktop-macos, sign-desktop-windows, publish-docker, publish-cli, publish-engines, publish-desktop]
     if: ${{ !cancelled() && !failure() && needs.plan.outputs.release == 'true' && needs.publish-docker.result == 'success' && needs.publish-cli.result == 'success' && (needs.publish-engines.result == 'success' || needs.publish-engines.result == 'skipped') && needs.publish-desktop.result == 'success' }}
     runs-on: ubuntu-24.04
     environment: ${{ needs.plan.outputs.dry_run != 'true' && 'release' || '' }}
     permissions:
       contents: write
-      pull-requests: write
       id-token: write
     env: *env
     steps:
@@ -1239,6 +1238,12 @@ jobs:
             build-desktop-linux-x64=${{ needs.build-desktop-linux.outputs.digest_x64 }}
             build-desktop-linux-arm64=${{ needs.build-desktop-linux.outputs.digest_arm64 }}
           require-digests: "true"
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OPENCODE_RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: bash .github/release/publish-github-release.sh "$RUNNER_TEMP"/in/*
       - *configure-release-role
       - name: Publish Homebrew formula
         env: *aws-step
@@ -1250,12 +1255,17 @@ jobs:
         run: bash .github/release/render-winget.sh "$RUNNER_TEMP/in/sign-windows" "$RUNNER_TEMP/in/sign-desktop-windows" "$RUNNER_TEMP/winget"
       - uses: ./.github/release/upload
         with: { name: publish-winget, path: "${{ runner.temp }}/winget" }
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          OPENCODE_RELEASE_NOTES: ${{ inputs.release_notes }}
-        run: bash .github/release/publish-github-release.sh "$RUNNER_TEMP"/in/*
+
+  publish-discord:
+    needs: [plan, publish-ecosystem]
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.release == 'true' && needs.publish-ecosystem.result == 'success' }}
+    runs-on: ubuntu-24.04
+    environment: ${{ needs.plan.outputs.dry_run != 'true' && 'release' || '' }}
+    permissions: { contents: read, id-token: write }
+    env: *env
+    steps:
+      - *checkout-release
+      - *configure-release-role
       - name: Post Discord announcement
         env:
           AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
@@ -1263,8 +1273,17 @@ jobs:
           AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
           OPENCODE_RELEASE_NOTES: ${{ inputs.release_notes }}
         run: bash .github/release/with-secrets.sh DISCORD_WEBHOOK=opencode/release/DISCORD_WEBHOOK -- bash .github/release/publish-discord.sh
+
+  publish-version-pr:
+    needs: [plan, tag, publish-ecosystem]
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.channel == 'latest' && needs.plan.outputs.set_staging != 'true' && needs.tag.result == 'success' && needs.publish-ecosystem.result == 'success' }}
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions: { contents: write, pull-requests: write }
+    env: *env
+    steps:
+      - *checkout-release
       - name: Open version PR back to dev
-        if: needs.plan.outputs.channel == 'latest'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
