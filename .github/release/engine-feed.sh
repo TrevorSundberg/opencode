@@ -9,7 +9,7 @@
 
 if [ "${1:-}" = --revoke-dispatch ]; then
   raw=${2:-}
-  check_releaser "revoke sidecar engines"
+  check_releaser "revoke sidecar engines" "${TRIGGERING_ACTOR:-}"
   check_exclusive_revoke_inputs revoke_engine "${REVOKE_DESKTOP:-}"
   [[ "$raw" =~ ^(dev|latest):(browser|office):([0-9]+\.[0-9]+\.[0-9]+-[0-9]+(,[0-9]+\.[0-9]+\.[0-9]+-[0-9]+)*)$ ]] ||
     die "Invalid revoke_engine '$raw'; expected <dev|latest>:<browser|office>:<X.Y.Z-R>[,<X.Y.Z-R>...]"

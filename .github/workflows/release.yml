@@ -5,7 +5,8 @@ run-name: "${{ inputs.revoke_engine && format('revoke-engine {0}', inputs.revoke
 # - Zone U jobs run repository code with contents: read only and no environment, secrets, id-token, or caches.
 # - Zone S/P jobs check out only /.github/release/, verify every downloaded artifact via require-digests: "true",
 #   and read short-lived credentials from AWS OIDC (arn:aws:iam::604439173067:role/github/opencode-release).
-# - publish-core runs npm publish before minting AWS/Cloudflare credentials so R2 tokens never exist during npm.
+# - publish-docker runs with packages: write only and gates latest CLI, engine, desktop, and ecosystem publishes.
+# - publish-cli runs npm publish before minting AWS/Cloudflare credentials so R2 tokens never exist during npm.
 # .github/release/ and this file are the security boundary for releases.
 
 on:
@@ -302,9 +303,11 @@ jobs:
       - name: Set up QEMU
         if: needs.plan.outputs.release == 'true'
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+        with: { cache-image: false }
       - name: Set up Buildx
         if: needs.plan.outputs.release == 'true'
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with: { cache-binary: false }
       - name: Pack OCI image
         if: needs.plan.outputs.release == 'true'
         working-directory: packages/cli
@@ -969,21 +972,79 @@ jobs:
 
   # ---- Zone P: Trusted Linux publish & ops (ubuntu-24.04; release env; /.github/release/ only) ----------------
 
-  publish-core:
+  publish-docker:
     needs: [plan, verify, plan-engines, build-cli, build-node, sign-macos, sign-windows, build-engines, sign-engines-macos, sign-engines-windows, verify-engines, build-desktop-linux, sign-desktop-macos, sign-desktop-windows-app, sign-desktop-windows, verify-desktop, desktop-deltas]
     if: >-
       ${{
-        !cancelled() && !failure() && needs.plan.result == 'success' && needs.plan.outputs.set_staging != 'true'
-        && (needs.plan.outputs.cli == 'true' || needs.plan.outputs.desktop == 'true')
+        !cancelled() && !failure() && needs.plan.result == 'success' && needs.plan.outputs.release == 'true' && needs.plan.outputs.set_staging != 'true'
         && (needs.plan.outputs.channel != 'latest' || needs.verify.result == 'success')
-        && (needs.plan.outputs.cli != 'true' || (needs.build-cli.result == 'success' && needs.sign-macos.result == 'success' && needs.sign-windows.result == 'success'))
+        && needs.build-cli.result == 'success' && needs.sign-macos.result == 'success' && needs.sign-windows.result == 'success'
+        && (needs.plan.outputs.node != 'true' || needs.build-node.result == 'success')
+        && needs.build-desktop-linux.result == 'success' && needs.sign-desktop-macos.result == 'success' && needs.sign-desktop-windows-app.result == 'success' && needs.sign-desktop-windows.result == 'success' && needs.desktop-deltas.result == 'success' && (needs.plan.outputs.dry_run == 'true' || needs.verify-desktop.result == 'success')
+        && ((needs.plan-engines.outputs.browser_engine != 'true' && needs.plan-engines.outputs.office_engine != 'true') || (needs.build-engines.result == 'success' && needs.sign-engines-macos.result == 'success' && needs.sign-engines-windows.result == 'success' && (needs.plan.outputs.dry_run == 'true' || needs.verify-engines.result == 'success')))
+      }}
+    runs-on: ubuntu-24.04
+    environment: ${{ needs.plan.outputs.dry_run != 'true' && 'release' || '' }}
+    permissions:
+      contents: read
+      packages: write
+    env: *env
+    steps:
+      - *checkout-release
+      - name: Download verified Docker archive
+        uses: ./.github/release/download
+        with:
+          pattern: build-docker
+          digests: build-docker=${{ needs.build-cli.outputs.docker_digest }}
+          require-digests: "true"
+      - name: Verify required production artifact digests
+        env:
+          REQ_DIGESTS: >-
+            ${{ needs.build-cli.outputs.npm_digest }}
+            ${{ needs.build-cli.outputs.archives_digest }}
+            ${{ needs.sign-macos.outputs.digest }}
+            ${{ needs.sign-windows.outputs.digest }}
+            ${{ needs.sign-desktop-macos.outputs.digest_arm64 }}
+            ${{ needs.sign-desktop-macos.outputs.digest_x64 }}
+            ${{ needs.sign-desktop-windows-app.outputs.digest_zst_x64 }}
+            ${{ needs.sign-desktop-windows-app.outputs.digest_zst_arm64 }}
+            ${{ needs.sign-desktop-windows-app.outputs.digest_zip }}
+            ${{ needs.sign-desktop-windows.outputs.digest }}
+            ${{ needs.build-desktop-linux.outputs.digest_x64 }}
+            ${{ needs.build-desktop-linux.outputs.digest_arm64 }}
+            ${{ needs.desktop-deltas.outputs.digest }}
+          ENG_NEEDED: ${{ needs.plan-engines.outputs.browser_engine == 'true' || needs.plan-engines.outputs.office_engine == 'true' }}
+          ENG_DIGESTS: >-
+            ${{ needs.build-engines.outputs.digest_linux_x64 }}
+            ${{ needs.build-engines.outputs.digest_linux_arm64 }}
+            ${{ needs.sign-engines-macos.outputs.digest_arm64 }}
+            ${{ needs.sign-engines-macos.outputs.digest_x64 }}
+            ${{ needs.sign-engines-windows.outputs.digest }}
+        run: |
+          read -r -a req <<< "$REQ_DIGESTS"
+          [ "${#req[@]}" -eq 13 ] || { echo "::error::Expected 13 required production artifact digests, got ${#req[@]}" >&2; exit 1; }
+          for d in "${req[@]}"; do [[ "$d" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Invalid production artifact digest: $d" >&2; exit 1; }; done
+          if [ "$ENG_NEEDED" = true ]; then
+            read -r -a eng <<< "$ENG_DIGESTS"
+            [ "${#eng[@]}" -eq 5 ] || { echo "::error::Expected 5 required engine artifact digests, got ${#eng[@]}" >&2; exit 1; }
+            for d in "${eng[@]}"; do [[ "$d" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Invalid engine artifact digest: $d" >&2; exit 1; }; done
+          fi
+      - name: Publish Docker image to GHCR
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: bash .github/release/publish-docker.sh "$RUNNER_TEMP/in/build-docker"
+
+  publish-cli:
+    needs: [plan, verify, plan-engines, build-cli, build-node, sign-macos, sign-windows, build-engines, sign-engines-macos, sign-engines-windows, verify-engines, build-desktop-linux, sign-desktop-macos, sign-desktop-windows-app, sign-desktop-windows, verify-desktop, desktop-deltas, publish-docker]
+    if: >-
+      ${{
+        !cancelled() && !failure() && needs.plan.result == 'success' && needs.plan.outputs.cli == 'true' && needs.plan.outputs.set_staging != 'true'
+        && (needs.plan.outputs.channel != 'latest' || needs.verify.result == 'success')
+        && (needs.plan.outputs.release != 'true' || needs.publish-docker.result == 'success')
+        && needs.build-cli.result == 'success' && needs.sign-macos.result == 'success' && needs.sign-windows.result == 'success'
         && (needs.plan.outputs.node != 'true' || needs.build-node.result == 'success')
         && (needs.plan.outputs.desktop != 'true' || (needs.build-desktop-linux.result == 'success' && needs.sign-desktop-macos.result == 'success' && needs.sign-desktop-windows-app.result == 'success' && needs.sign-desktop-windows.result == 'success' && needs.desktop-deltas.result == 'success' && (needs.plan.outputs.dry_run == 'true' || needs.verify-desktop.result == 'success')))
         && (needs.plan.outputs.desktop != 'true' || (needs.plan-engines.outputs.browser_engine != 'true' && needs.plan-engines.outputs.office_engine != 'true') || (needs.build-engines.result == 'success' && needs.sign-engines-macos.result == 'success' && needs.sign-engines-windows.result == 'success' && (needs.plan.outputs.dry_run == 'true' || needs.verify-engines.result == 'success')))
       }}
-    concurrency:
-      group: release-publish-${{ needs.plan.outputs.channel }}
-      cancel-in-progress: false
     runs-on: ubuntu-24.04
     environment: ${{ needs.plan.outputs.dry_run != 'true' && 'release' || '' }}
     permissions:
@@ -994,11 +1055,9 @@ jobs:
     steps:
       - *checkout-release
       - name: Set up Node
-        if: needs.plan.outputs.cli == 'true'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with: { node-version: "24.11.0" }
       - name: Download verified CLI artifacts
-        if: needs.plan.outputs.cli == 'true'
         uses: ./.github/release/download
         with:
           pattern: "{build-npm,build-archives,sign-macos,sign-windows}"
@@ -1027,38 +1086,8 @@ jobs:
         run: |
           cp "$RUNNER_TEMP"/in-node/build-node-*/npm/*.tgz "$RUNNER_TEMP/in-cli/build-npm/"
           cp "$RUNNER_TEMP"/in-node/build-node-*/archives/* "$RUNNER_TEMP/in-cli/build-archives/"
-      - name: Download verified sidecar engine artifacts
-        if: needs.plan.outputs.desktop == 'true' && (needs.plan-engines.outputs.browser_engine == 'true' || needs.plan-engines.outputs.office_engine == 'true')
-        uses: ./.github/release/download
-        with:
-          pattern: "{build-engines-linux-*,sign-engines-macos-*,sign-engines-windows}"
-          path: ${{ runner.temp }}/in-engines
-          digests: >-
-            build-engines-linux-x64=${{ needs.build-engines.outputs.digest_linux_x64 }}
-            build-engines-linux-arm64=${{ needs.build-engines.outputs.digest_linux_arm64 }}
-            sign-engines-macos-arm64=${{ needs.sign-engines-macos.outputs.digest_arm64 }}
-            sign-engines-macos-x64=${{ needs.sign-engines-macos.outputs.digest_x64 }}
-            sign-engines-windows=${{ needs.sign-engines-windows.outputs.digest }}
-          require-digests: "true"
-      - name: Download verified desktop artifacts
-        if: needs.plan.outputs.desktop == 'true'
-        uses: ./.github/release/download
-        with:
-          pattern: "{sign-desktop-macos-*,sign-desktop-windows-zst-*,sign-desktop-windows-zip,sign-desktop-windows,build-desktop-linux-*,desktop-deltas}"
-          path: ${{ runner.temp }}/in-desktop
-          digests: >-
-            sign-desktop-macos-arm64=${{ needs.sign-desktop-macos.outputs.digest_arm64 }}
-            sign-desktop-macos-x64=${{ needs.sign-desktop-macos.outputs.digest_x64 }}
-            sign-desktop-windows-zst-x64=${{ needs.sign-desktop-windows-app.outputs.digest_zst_x64 }}
-            sign-desktop-windows-zst-arm64=${{ needs.sign-desktop-windows-app.outputs.digest_zst_arm64 }}
-            sign-desktop-windows-zip=${{ needs.sign-desktop-windows-app.outputs.digest_zip }}
-            sign-desktop-windows=${{ needs.sign-desktop-windows.outputs.digest }}
-            build-desktop-linux-x64=${{ needs.build-desktop-linux.outputs.digest_x64 }}
-            build-desktop-linux-arm64=${{ needs.build-desktop-linux.outputs.digest_arm64 }}
-            desktop-deltas=${{ needs.desktop-deltas.outputs.digest }}
-          require-digests: "true"
       - name: Attest build provenance
-        if: needs.plan.outputs.cli == 'true' && needs.plan.outputs.dry_run != 'true'
+        if: needs.plan.outputs.dry_run != 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
@@ -1067,11 +1096,11 @@ jobs:
             ${{ runner.temp }}/in-cli/sign-windows/*.tgz
             ${{ runner.temp }}/in-cli/build-archives/opencode*
       - name: Publish npm packages
-        if: needs.plan.outputs.cli == 'true'
         env: { GH_TOKEN: "${{ github.token }}" }
         run: bash .github/release/publish-npm.sh "$RUNNER_TEMP/in-cli/build-npm" "$RUNNER_TEMP/in-cli/sign-macos" "$RUNNER_TEMP/in-cli/sign-windows"
       - *configure-release-role
-      - id: cloudflare-token
+      - &cloudflare-token
+        id: cloudflare-token
         name: Cloudflare token
         if: needs.plan.outputs.dry_run != 'true'
         env:
@@ -1081,13 +1110,46 @@ jobs:
           CLOUDFLARE_TOKEN_URL: ${{ vars.CLOUDFLARE_TOKEN_URL }}
         run: bash .github/release/cloudflare-token.sh
       - name: Publish CLI archives to R2
-        if: needs.plan.outputs.cli == 'true'
         env:
           CLOUDFLARE_ACCOUNT_ID: 15d29c8639fd3733b1b5486a2acfd968
           CLOUDFLARE_API_TOKEN: ${{ steps.cloudflare-token.outputs.token }}
         run: bash .github/release/publish-cli.sh "$RUNNER_TEMP/in-cli/build-archives" "$RUNNER_TEMP/in-cli/sign-macos" "$RUNNER_TEMP/in-cli/sign-windows"
+
+  publish-engines:
+    needs: [plan, verify, plan-engines, build-cli, build-node, sign-macos, sign-windows, build-engines, sign-engines-macos, sign-engines-windows, verify-engines, build-desktop-linux, sign-desktop-macos, sign-desktop-windows-app, sign-desktop-windows, verify-desktop, desktop-deltas, publish-docker, publish-cli]
+    if: >-
+      ${{
+        !cancelled() && !failure() && needs.plan.result == 'success' && needs.plan.outputs.desktop == 'true' && needs.plan.outputs.set_staging != 'true'
+        && (needs.plan-engines.outputs.browser_engine == 'true' || needs.plan-engines.outputs.office_engine == 'true')
+        && (needs.plan.outputs.channel != 'latest' || needs.verify.result == 'success')
+        && (needs.plan.outputs.release != 'true' || needs.publish-docker.result == 'success')
+        && (needs.plan.outputs.cli != 'true' || needs.publish-cli.result == 'success')
+        && needs.build-engines.result == 'success' && needs.sign-engines-macos.result == 'success' && needs.sign-engines-windows.result == 'success' && (needs.plan.outputs.dry_run == 'true' || needs.verify-engines.result == 'success')
+        && needs.build-desktop-linux.result == 'success' && needs.sign-desktop-macos.result == 'success' && needs.sign-desktop-windows-app.result == 'success' && needs.sign-desktop-windows.result == 'success' && needs.desktop-deltas.result == 'success' && (needs.plan.outputs.dry_run == 'true' || needs.verify-desktop.result == 'success')
+      }}
+    concurrency:
+      group: release-engines-${{ needs.plan.outputs.dry_run == 'true' && format('dry-run-{0}', github.run_id) || needs.plan.outputs.channel }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    environment: ${{ needs.plan.outputs.dry_run != 'true' && 'release' || '' }}
+    permissions: { contents: read, id-token: write }
+    env: *env
+    steps:
+      - *checkout-release
+      - name: Download verified sidecar engine artifacts
+        uses: ./.github/release/download
+        with:
+          pattern: "{build-engines-linux-*,sign-engines-macos-*,sign-engines-windows}"
+          digests: >-
+            build-engines-linux-x64=${{ needs.build-engines.outputs.digest_linux_x64 }}
+            build-engines-linux-arm64=${{ needs.build-engines.outputs.digest_linux_arm64 }}
+            sign-engines-macos-arm64=${{ needs.sign-engines-macos.outputs.digest_arm64 }}
+            sign-engines-macos-x64=${{ needs.sign-engines-macos.outputs.digest_x64 }}
+            sign-engines-windows=${{ needs.sign-engines-windows.outputs.digest }}
+          require-digests: "true"
+      - *configure-release-role
+      - *cloudflare-token
       - name: Publish sidecar engines to R2
-        if: needs.plan.outputs.desktop == 'true' && (needs.plan-engines.outputs.browser_engine == 'true' || needs.plan-engines.outputs.office_engine == 'true')
         env:
           CLOUDFLARE_ACCOUNT_ID: 15d29c8639fd3733b1b5486a2acfd968
           CLOUDFLARE_API_TOKEN: ${{ steps.cloudflare-token.outputs.token }}
@@ -1102,25 +1164,61 @@ jobs:
           LINUX_PINS_X64: ${{ needs.build-desktop-linux.outputs.linux_pins_x64 }}
           LINUX_PINS_ARM64: ${{ needs.build-desktop-linux.outputs.linux_pins_arm64 }}
         run: |
-          if [ "$BROWSER_ENGINE" = true ]; then BUILD_CEF="$BROWSER_CEF" bash .github/release/engine-feed.sh --publish browser "$RUNNER_TEMP/in-engines"; fi
-          if [ "$OFFICE_ENGINE" = true ]; then bash .github/release/engine-feed.sh --publish office "$RUNNER_TEMP/in-engines"; fi
+          if [ "$BROWSER_ENGINE" = true ]; then BUILD_CEF="$BROWSER_CEF" bash .github/release/engine-feed.sh --publish browser "$RUNNER_TEMP/in"; fi
+          if [ "$OFFICE_ENGINE" = true ]; then bash .github/release/engine-feed.sh --publish office "$RUNNER_TEMP/in"; fi
+
+  publish-desktop:
+    needs: [plan, verify, plan-engines, build-cli, build-node, sign-macos, sign-windows, build-engines, sign-engines-macos, sign-engines-windows, verify-engines, build-desktop-linux, sign-desktop-macos, sign-desktop-windows-app, sign-desktop-windows, verify-desktop, desktop-deltas, publish-docker, publish-cli, publish-engines]
+    if: >-
+      ${{
+        !cancelled() && !failure() && needs.plan.result == 'success' && needs.plan.outputs.desktop == 'true' && needs.plan.outputs.set_staging != 'true'
+        && (needs.plan.outputs.channel != 'latest' || needs.verify.result == 'success')
+        && (needs.plan.outputs.release != 'true' || needs.publish-docker.result == 'success')
+        && (needs.plan.outputs.cli != 'true' || needs.publish-cli.result == 'success')
+        && needs.build-desktop-linux.result == 'success' && needs.sign-desktop-macos.result == 'success' && needs.sign-desktop-windows-app.result == 'success' && needs.sign-desktop-windows.result == 'success' && needs.desktop-deltas.result == 'success' && (needs.plan.outputs.dry_run == 'true' || needs.verify-desktop.result == 'success')
+        && ((needs.plan-engines.outputs.browser_engine != 'true' && needs.plan-engines.outputs.office_engine != 'true') || (needs.build-engines.result == 'success' && needs.sign-engines-macos.result == 'success' && needs.sign-engines-windows.result == 'success' && (needs.plan.outputs.dry_run == 'true' || needs.verify-engines.result == 'success') && needs.publish-engines.result == 'success'))
+      }}
+    concurrency:
+      group: release-desktop-${{ needs.plan.outputs.dry_run == 'true' && format('dry-run-{0}', github.run_id) || needs.plan.outputs.channel }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    environment: ${{ needs.plan.outputs.dry_run != 'true' && 'release' || '' }}
+    permissions: { contents: read, id-token: write }
+    env: *env
+    steps:
+      - *checkout-release
+      - name: Download verified desktop artifacts
+        uses: ./.github/release/download
+        with:
+          pattern: "{sign-desktop-macos-*,sign-desktop-windows-zst-*,sign-desktop-windows-zip,sign-desktop-windows,build-desktop-linux-*,desktop-deltas}"
+          digests: >-
+            sign-desktop-macos-arm64=${{ needs.sign-desktop-macos.outputs.digest_arm64 }}
+            sign-desktop-macos-x64=${{ needs.sign-desktop-macos.outputs.digest_x64 }}
+            sign-desktop-windows-zst-x64=${{ needs.sign-desktop-windows-app.outputs.digest_zst_x64 }}
+            sign-desktop-windows-zst-arm64=${{ needs.sign-desktop-windows-app.outputs.digest_zst_arm64 }}
+            sign-desktop-windows-zip=${{ needs.sign-desktop-windows-app.outputs.digest_zip }}
+            sign-desktop-windows=${{ needs.sign-desktop-windows.outputs.digest }}
+            build-desktop-linux-x64=${{ needs.build-desktop-linux.outputs.digest_x64 }}
+            build-desktop-linux-arm64=${{ needs.build-desktop-linux.outputs.digest_arm64 }}
+            desktop-deltas=${{ needs.desktop-deltas.outputs.digest }}
+          require-digests: "true"
+      - *configure-release-role
+      - *cloudflare-token
       - name: Publish desktop to R2
-        if: needs.plan.outputs.desktop == 'true'
         env:
           CLOUDFLARE_ACCOUNT_ID: 15d29c8639fd3733b1b5486a2acfd968
           CLOUDFLARE_API_TOKEN: ${{ steps.cloudflare-token.outputs.token }}
           OPENCODE_STAGING_PERCENTAGE: ${{ needs.plan.outputs.staging_percentage }}
           OPENCODE_ALLOW_EMPTY_DESKTOP_FEED: ${{ vars.OPENCODE_ALLOW_EMPTY_DESKTOP_FEED }}
-        run: bash .github/release/publish-desktop.sh --publish "$RUNNER_TEMP/in-desktop"
+        run: bash .github/release/publish-desktop.sh --publish "$RUNNER_TEMP/in"
 
   publish-ecosystem:
-    needs: [plan, tag, build-cli, sign-macos, sign-windows, build-desktop-linux, sign-desktop-macos, sign-desktop-windows, publish-core]
-    if: ${{ !cancelled() && !failure() && needs.plan.outputs.release == 'true' && needs.publish-core.result == 'success' }}
+    needs: [plan, tag, build-cli, sign-macos, sign-windows, build-desktop-linux, sign-desktop-macos, sign-desktop-windows, publish-docker, publish-cli, publish-engines, publish-desktop]
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.release == 'true' && needs.publish-docker.result == 'success' && needs.publish-cli.result == 'success' && (needs.publish-engines.result == 'success' || needs.publish-engines.result == 'skipped') && needs.publish-desktop.result == 'success' }}
     runs-on: ubuntu-24.04
     environment: ${{ needs.plan.outputs.dry_run != 'true' && 'release' || '' }}
     permissions:
       contents: write
-      packages: write
       pull-requests: write
       id-token: write
     env: *env
@@ -1129,9 +1227,8 @@ jobs:
       - name: Download verified release artifacts
         uses: ./.github/release/download
         with:
-          pattern: "{build-docker,build-npm,build-archives,sign-macos,sign-windows,sign-desktop-macos-*,sign-desktop-windows,build-desktop-linux-*}"
+          pattern: "{build-npm,build-archives,sign-macos,sign-windows,sign-desktop-macos-*,sign-desktop-windows,build-desktop-linux-*}"
           digests: >-
-            build-docker=${{ needs.build-cli.outputs.docker_digest }}
             build-npm=${{ needs.build-cli.outputs.npm_digest }}
             build-archives=${{ needs.build-cli.outputs.archives_digest }}
             sign-macos=${{ needs.sign-macos.outputs.digest }}
@@ -1142,9 +1239,6 @@ jobs:
             build-desktop-linux-x64=${{ needs.build-desktop-linux.outputs.digest_x64 }}
             build-desktop-linux-arm64=${{ needs.build-desktop-linux.outputs.digest_arm64 }}
           require-digests: "true"
-      - name: Publish Docker image to GHCR
-        env: { GH_TOKEN: "${{ github.token }}" }
-        run: bash .github/release/publish-docker.sh "$RUNNER_TEMP/in/build-docker"
       - *configure-release-role
       - name: Publish Homebrew formula
         env: *aws-step
@@ -1180,7 +1274,7 @@ jobs:
   revoke-engine:
     if: github.repository == 'anomalyco/opencode' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && inputs.revoke_engine
     concurrency:
-      group: release-publish-${{ startsWith(inputs.revoke_engine, 'latest:') && 'latest' || 'dev' }}
+      group: release-engines-${{ inputs.dry_run && format('dry-run-{0}', github.run_id) || (startsWith(inputs.revoke_engine, 'latest:') && 'latest' || 'dev') }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     environment: ${{ !inputs.dry_run && 'release' || '' }}
@@ -1203,7 +1297,7 @@ jobs:
   revoke-desktop:
     if: github.repository == 'anomalyco/opencode' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && inputs.revoke_desktop
     concurrency:
-      group: release-publish-${{ startsWith(inputs.revoke_desktop, 'latest:') && 'latest' || 'dev' }}
+      group: release-desktop-${{ inputs.dry_run && format('dry-run-{0}', github.run_id) || (startsWith(inputs.revoke_desktop, 'latest:') && 'latest' || 'dev') }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     environment: ${{ !inputs.dry_run && 'release' || '' }}
@@ -1226,7 +1320,7 @@ jobs:
   set-staging:
     needs: [plan]
     if: ${{ !cancelled() && needs.plan.outputs.set_staging == 'true' }}
-    concurrency: { group: release-publish-latest, cancel-in-progress: false }
+    concurrency: { group: release-desktop-latest, cancel-in-progress: false }
     runs-on: ubuntu-24.04
     environment: release
     permissions: { contents: read, id-token: write }

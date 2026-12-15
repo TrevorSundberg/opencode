@@ -335,8 +335,14 @@ expect_json() {
 }
 
 check_releaser() {
-  local action=${1:-"start stable releases"}
-  local actor=${TRIGGERING_ACTOR:-${GITHUB_TRIGGERING_ACTOR:-${GITHUB_ACTOR:-}}}
+  local action=${1:-"start stable releases"} actor
+  if [ "$#" -ge 2 ]; then
+    actor=$2
+  elif [ "${TRIGGERING_ACTOR+set}" = set ]; then
+    actor=$TRIGGERING_ACTOR
+  else
+    actor=${GITHUB_TRIGGERING_ACTOR:-${GITHUB_ACTOR:-}}
+  fi
   [ -n "$actor" ] || die "Only releasers can $action; the triggering actor is unknown"
   if ! (shopt -s nocasematch; [[ "$actor" = thdxr || "$actor" = Hona || "$actor" = rekram1-node ]]); then
     die "$actor is not allowed to $action"

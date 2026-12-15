@@ -6,7 +6,7 @@
 
 if [ "${1:-}" = --revoke-dispatch ]; then
   raw=${2:-}
-  check_releaser "revoke desktop releases"
+  check_releaser "revoke desktop releases" "${TRIGGERING_ACTOR:-}"
   check_exclusive_revoke_inputs revoke_desktop "${REVOKE_ENGINE:-}"
   [[ "$raw" =~ ^(dev|latest):([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(,[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)*)$ ]] ||
     die "Invalid revoke_desktop '$raw'; expected <dev|latest>:<ver>[,<ver>...]"
