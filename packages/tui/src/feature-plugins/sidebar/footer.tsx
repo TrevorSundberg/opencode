@@ -22,10 +22,12 @@ function View(props: { api: TuiPluginApi; sessionID: string }) {
     const out = abbreviateHome(dir, paths.home)
     const branch = session?.directory === props.api.state.path.directory ? props.api.state.vcs?.branch : undefined
     const text = branch ? out + ":" + branch : out
-    const list = text.split("/")
+    // The name follows the last separator, a backslash on Windows. The parent keeps it, so a folder with none (the
+    // home folder, "~") shows no separator before it.
+    const at = Math.max(text.lastIndexOf("/"), text.lastIndexOf("\\"))
     return {
-      parent: list.slice(0, -1).join("/"),
-      name: list.at(-1) ?? "",
+      parent: text.slice(0, at + 1),
+      name: text.slice(at + 1),
     }
   })
 
@@ -65,7 +67,7 @@ function View(props: { api: TuiPluginApi; sessionID: string }) {
         </box>
       </Show>
       <text>
-        <span style={{ fg: theme().textMuted }}>{path().parent}/</span>
+        <span style={{ fg: theme().textMuted }}>{path().parent}</span>
         <span style={{ fg: theme().text }}>{path().name}</span>
       </text>
       <text fg={theme().textMuted}>
