@@ -2,11 +2,11 @@
 # publish-github-release.sh <dir>...: attaches the CLI archives and desktop builds in the given artifact dirs, plus
 # a SHA256SUMS, to the v<version> GitHub release with OPENCODE_RELEASE_NOTES. Immutable releases lock assets once
 # published, so they go to a draft first. Re-running against an already-published immutable release verifies every
-# staged asset filename, exact byte size, and byte-for-byte SHA256SUMS parity against the published release.
+# staged asset filename, exact byte size, and GitHub SHA-256 digest (including SHA256SUMS) against the published release.
 . "$(dirname "$0")/lib.sh"
 
 assets=$(mktemp -d)
-trap 'rm -rf "$assets" "$assets.md" "$assets.err" "$assets.remote"' EXIT
+trap 'rm -rf "$assets" "$assets.md" "$assets.err"' EXIT
 for dir in "$@"; do
   find "$dir" -maxdepth 1 -type f \( -name 'opencode-*.zip' -o -name 'opencode-*.tar.gz' -o -name 'opencode-desktop-*' \) \
     ! -name '*.tgz' ! -name '*.app.tar' ! -name '*.tar.zst' ! -name '*.ocpatch' -exec cp {} "$assets/" \;
@@ -30,7 +30,8 @@ if [ "$view_rc" = 0 ]; then
       shopt -s nullglob
       for f in "$assets"/*; do
         [ -f "$f" ] || continue
-        jq -n --arg name "$(basename "$f")" --argjson size "$(size "$f")" '{name: $name, size: $size}'
+        h=$(sha256 "$f" | cut -c1-64) || die "Failed to hash $f"
+        jq -n --arg name "$(basename "$f")" --argjson size "$(size "$f")" --arg digest "sha256:$h" '{name: $name, size: $size, digest: $digest}'
       done | jq -cs '.'
     )
     mismatch=$(jq -r --argjson expected "$expected" '
@@ -40,22 +41,17 @@ if [ "$view_rc" = 0 ]; then
       elif ($expected | map(.name) | index("SHA256SUMS")) == null then "missing local SHA256SUMS"
       elif (.assets | map(.name) | index("SHA256SUMS")) == null then "missing remote SHA256SUMS"
       else
-        (.assets | map({key: .name, value: .size}) | from_entries) as $remote
+        (.assets | map({key: .name, value: {size: .size, digest: (.digest // "")}}) | from_entries) as $remote
         | [ $expected[] | . as $e |
             if ($remote | has($e.name) | not) then "missing:\($e.name)"
-            elif $remote[$e.name] != $e.size then "size:\($e.name)(remote=\($remote[$e.name]),local=\($e.size))"
+            elif $remote[$e.name].size != $e.size then "size:\($e.name)(remote=\($remote[$e.name].size),local=\($e.size))"
+            elif $remote[$e.name].digest != $e.digest then "digest:\($e.name)(remote=\($remote[$e.name].digest),local=\($e.digest))"
             else empty end
           ] | join(", ")
       end
     ' <<< "$release_json" | tr -d '\r') || die "Could not verify assets on published release $tag"
     [ -z "$mismatch" ] || die "Published immutable GitHub release $tag does not match staged assets: $mismatch"
-    remote_dir="$assets.remote"
-    mkdir -p "$remote_dir"
-    gh release download "$tag" --pattern SHA256SUMS --dir "$remote_dir" ||
-      die "Could not download published SHA256SUMS for $tag"
-    [ -f "$remote_dir/SHA256SUMS" ] && cmp -s "$assets/SHA256SUMS" "$remote_dir/SHA256SUMS" ||
-      die "Published SHA256SUMS for $tag does not match staged assets"
-    echo "already published immutable GitHub release $tag (all assets and SHA256SUMS verified)"
+    echo "already published immutable GitHub release $tag (all asset sizes and sha256 digests verified)"
     exit 0
   fi
 else

@@ -25,12 +25,13 @@ else
   fi
 fi
 
-existing=$(gh pr list --repo "$GH_REPO" --base dev --head "${GH_REPO%%/*}:$branch" --state all --json number --jq 'length' | tr -d '\r')
+existing=$(gh api "repos/$GH_REPO/pulls?state=all&base=dev&head=${GH_REPO%%/*}:$branch" \
+  --jq '[.[] | select(.state == "open" or .merged_at != null)] | length' | tr -d '\r')
 case "$existing" in
   ''|*[!0123456789]*) die "Unexpected response listing version PRs for $branch: $existing" ;;
 esac
 if [ "$existing" -ge 1 ]; then
-  echo "already exists: version PR for $branch"
+  echo "already exists: open or merged version PR for $branch"
   exit 0
 fi
 body="Brings the versions and changelog of the published \`v$OPENCODE_VERSION\` release back to \`dev\`. The \`v$OPENCODE_VERSION\` tag points at this commit."
