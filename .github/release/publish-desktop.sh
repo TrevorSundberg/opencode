@@ -4,6 +4,17 @@
 # adjusts staging/rollout percentage (--set-staging), or revokes bad desktop version(s) (--revoke).
 . "$(dirname "$0")/lib.sh"
 
+if [ "${1:-}" = --revoke-dispatch ]; then
+  raw=${2:-}
+  check_releaser "revoke desktop releases"
+  check_exclusive_revoke_inputs revoke_desktop "${REVOKE_ENGINE:-}"
+  [[ "$raw" =~ ^(dev|latest):([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(,[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)*)$ ]] ||
+    die "Invalid revoke_desktop '$raw'; expected <dev|latest>:<ver>[,<ver>...]"
+  channel=${BASH_REMATCH[1]}
+  IFS=, read -r -a vers <<< "${BASH_REMATCH[2]}"
+  exec env OPENCODE_CHANNEL="$channel" bash "$0" --revoke "${vers[@]}"
+fi
+
 case "${OPENCODE_CHANNEL:-}" in
   latest) wire_channel=latest ;;
   dev|pr) wire_channel=dev ;;
@@ -187,11 +198,11 @@ cmd_publish() {
   local mac_x64_zst="$in_dir/sign-desktop-macos-x64/opencode-desktop-mac-x64.tar.zst"
   local mac_x64_zip="$in_dir/sign-desktop-macos-x64/opencode-desktop-mac-x64.zip"
   local mac_x64_dmg="$in_dir/sign-desktop-macos-x64/opencode-desktop-mac-x64.dmg"
-  local win_x64_zst="$in_dir/sign-desktop-windows-app/opencode-desktop-win-x64.tar.zst"
-  local win_x64_zip="$in_dir/sign-desktop-windows-app/opencode-desktop-win-x64.zip"
+  local win_x64_zst="$in_dir/sign-desktop-windows-zst-x64/opencode-desktop-win-x64.tar.zst"
+  local win_x64_zip="$in_dir/sign-desktop-windows-zip/opencode-desktop-win-x64.zip"
   local win_x64_setup="$in_dir/sign-desktop-windows/opencode-desktop-win-x64.exe"
-  local win_arm64_zst="$in_dir/sign-desktop-windows-app/opencode-desktop-win-arm64.tar.zst"
-  local win_arm64_zip="$in_dir/sign-desktop-windows-app/opencode-desktop-win-arm64.zip"
+  local win_arm64_zst="$in_dir/sign-desktop-windows-zst-arm64/opencode-desktop-win-arm64.tar.zst"
+  local win_arm64_zip="$in_dir/sign-desktop-windows-zip/opencode-desktop-win-arm64.zip"
   local win_arm64_setup="$in_dir/sign-desktop-windows/opencode-desktop-win-arm64.exe"
   local lin_x64_zst="$in_dir/build-desktop-linux-x64/opencode-desktop-linux-x86_64.tar.zst"
   local lin_x64_app="$in_dir/build-desktop-linux-x64/opencode-desktop-linux-x86_64.AppImage"

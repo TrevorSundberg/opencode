@@ -333,3 +333,21 @@ expect_json() {
   jq -e --slurp '.[0] == .[1]' "$1" "$2" > /dev/null ||
     die "$3 in the artifact is not the pinned target ($2)"
 }
+
+check_releaser() {
+  local action=${1:-"start stable releases"}
+  local actor=${TRIGGERING_ACTOR:-${GITHUB_TRIGGERING_ACTOR:-${GITHUB_ACTOR:-}}}
+  [ -n "$actor" ] || die "Only releasers can $action; the triggering actor is unknown"
+  if ! (shopt -s nocasematch; [[ "$actor" = thdxr || "$actor" = Hona || "$actor" = rekram1-node ]]); then
+    die "$actor is not allowed to $action"
+  fi
+}
+
+check_exclusive_revoke_inputs() {
+  local name=$1 other=${2:-}
+  if { [ -n "${INPUT_BUMP:-}" ] && [ "$INPUT_BUMP" != none ]; } || [ -n "${INPUT_VERSION:-}" ] ||
+     [ -n "${INPUT_STAGING_PERCENTAGE:-}" ] || [ -n "${INPUT_RELEASE_NOTES:-}" ] || [ -n "$other" ] ||
+     { [ -n "${INPUT_TARGET:-}" ] && [ "$INPUT_TARGET" != all ]; }; then
+    die "Do not combine $name with bump, version, staging_percentage, release_notes, target, or another revoke input"
+  fi
+}

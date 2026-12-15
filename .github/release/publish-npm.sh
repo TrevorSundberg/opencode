@@ -15,20 +15,21 @@ if [ "$OPENCODE_CHANNEL" != latest ]; then
   for target in linux-arm64 linux-x64 darwin-arm64 windows-arm64 windows-x64; do expected="$expected @opencode/cli-node-$target"; done
 fi
 
+shopt -s nullglob
 if ! dry_run; then
   pids=()
-  for file in "$npm_dir"/*.tgz; do
-    gh attestation verify "$file" --repo anomalyco/opencode --signer-workflow anomalyco/opencode/.github/workflows/release.yml > /dev/null &
-    pids+=("$!")
-    if [ "${#pids[@]}" -ge 8 ]; then
-      for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" || die "Attestation verification failed"; done
-      pids=()
-    fi
+  for dir in "$npm_dir" "$@"; do
+    for file in "$dir"/*.tgz; do
+      gh attestation verify "$file" --repo anomalyco/opencode --signer-workflow anomalyco/opencode/.github/workflows/release.yml > /dev/null &
+      pids+=("$!")
+      if [ "${#pids[@]}" -ge 8 ]; then
+        for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" || die "Attestation verification failed"; done
+        pids=()
+      fi
+    done
   done
   for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" || die "Attestation verification failed"; done
 fi
-
-shopt -s nullglob
 files=()
 for dir in "$@"; do files+=("$dir"/*.tgz); done
 files+=("$npm_dir"/*.tgz)

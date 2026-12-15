@@ -3,6 +3,18 @@
 # staples, and packs a macOS .app or .framework zip with --norsrc. Reusable by sidecar engines and desktop.
 . "$(dirname "$0")/lib.sh"
 
+if [ "${1:-}" = --sign-engines-all ]; then
+  in_root=${2:?} out_arm64=${3:?} out_x64=${4:?}
+  bash "$0" --sign-engines arm64 "$in_root/build-engines-macos-arm64" "$out_arm64" &
+  pid_arm64=$!
+  bash "$0" --sign-engines x64 "$in_root/build-engines-macos-x64" "$out_x64" &
+  pid_x64=$!
+  rc=0
+  wait "$pid_arm64" || rc=$?
+  wait "$pid_x64" || rc=$?
+  exit "$rc"
+fi
+
 if [ "${1:-}" = --sign-engines ]; then
   arch=${2:?} in=${3:?} out=${4:?}
   mkdir -p "$out"
@@ -36,8 +48,26 @@ if [ "${1:-}" = --sign-engines ]; then
   exit 0
 fi
 
+if [ "${1:-}" = --sign-desktop-all ]; then
+  in_root=${2:?} out_arm64=${3:?} out_x64=${4:?} cli_dir=${5:-}
+  command -v zstd > /dev/null || brew install zstd
+  cli_arm64="" cli_x64=""
+  if [ -n "$cli_dir" ]; then
+    cli_arm64="$cli_dir/opencode-cli-darwin-arm64-$OPENCODE_VERSION.tgz"
+    cli_x64="$cli_dir/opencode-cli-darwin-x64-baseline-$OPENCODE_VERSION.tgz"
+  fi
+  bash "$0" --sign-desktop arm64 "$in_root/build-desktop-macos-arm64" "$out_arm64" "$cli_arm64" &
+  pid_arm64=$!
+  bash "$0" --sign-desktop x64 "$in_root/build-desktop-macos-x64" "$out_x64" "$cli_x64" &
+  pid_x64=$!
+  rc=0
+  wait "$pid_arm64" || rc=$?
+  wait "$pid_x64" || rc=$?
+  exit "$rc"
+fi
+
 if [ "${1:-}" = --sign-desktop ]; then
-  arch=${2:?} in=${3:?} out=${4:?}
+  arch=${2:?} in=${3:?} out=${4:?} cli_tgz=${5:-}
   mkdir -p "$out"
   if [ "${OPENCODE_CHANNEL:-dev}" = latest ]; then
     app_name="OpenCode" bundle_id="ai.opencode.desktop"
@@ -56,6 +86,8 @@ if [ "${1:-}" = --sign-desktop ]; then
       'Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt')
   fi
   command -v zstd > /dev/null || brew install zstd
+  extra_args=()
+  [ -z "$cli_tgz" ] || extra_args+=(--inject-cli-tgz "$cli_tgz")
   bash "$0" --input "$in/unsigned-desktop-macos-$arch.zip" --bundle "$app_name.app" \
     --arch "$arch" --bundle-id "$bundle_id" --executable "$app_name" --version "$OPENCODE_VERSION" \
     --entitlements "$release_dir/entitlements/desktop.plist" \
@@ -63,12 +95,12 @@ if [ "${1:-}" = --sign-desktop ]; then
     --macho-allowlist "$desktop_macho_allowlist" \
     --out "$out/opencode-desktop-mac-$arch.zip" \
     --tar-zst-out "$out/opencode-desktop-mac-$arch.tar.zst" \
-    --dmg-out "$out/opencode-desktop-mac-$arch.dmg"
+    --dmg-out "$out/opencode-desktop-mac-$arch.dmg" ${extra_args[@]+"${extra_args[@]}"}
   exit 0
 fi
 
 input="" bundle="" arch="" out="" tar_zst_out="" dmg_out="" bundle_id="" executable="" version="" entitlements="" cli_entitlements=""
-embed_framework="" split_wrapper_out="" macho_allowlist=""
+embed_framework="" split_wrapper_out="" macho_allowlist="" inject_cli_tgz=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --input) input=$2; shift 2 ;;
@@ -85,6 +117,7 @@ while [ $# -gt 0 ]; do
     --embed-framework) embed_framework=$2; shift 2 ;;
     --split-wrapper-out) split_wrapper_out=$2; shift 2 ;;
     --macho-allowlist) macho_allowlist=$2; shift 2 ;;
+    --inject-cli-tgz) inject_cli_tgz=$2; shift 2 ;;
     *) die "Unknown sign-macos-bundle.sh option: $1" ;;
   esac
 done
@@ -184,6 +217,20 @@ target="$work/in/$bundle"
 [ -d "$target" ] && [ ! -L "$target" ] && [ "$(find "$work/in" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" = 1 ] ||
   die "Archive $input must contain exactly one top-level directory '$bundle'"
 check_tree_safety "$target"
+if [ -n "$inject_cli_tgz" ]; then
+  [ -f "$inject_cli_tgz" ] || die "Missing --inject-cli-tgz archive: $inject_cli_tgz"
+  [ ! -e "$target/Contents/Resources/opencode-cli" ] ||
+    die "Bundle already contains Contents/Resources/opencode-cli when injecting CLI"
+  mkdir -p "$target/Contents/Resources"
+  /usr/bin/tar -xzOf "$inject_cli_tgz" package/bin/opencode > "$work/opencode-cli"
+  [ -s "$work/opencode-cli" ] || die "Empty opencode binary in $inject_cli_tgz"
+  chmod 0755 "$work/opencode-cli"
+  file -b "$work/opencode-cli" | grep -q '^Mach-O' || die "Injected CLI is not a Mach-O binary"
+  cli_cpu=$(lipo -archs "$work/opencode-cli")
+  [ "$cli_cpu" = "$expected_cpu" ] || die "Injected CLI arch '$cli_cpu', expected '$expected_cpu'"
+  mv "$work/opencode-cli" "$target/Contents/Resources/opencode-cli"
+  printf '%s\n' "$OPENCODE_VERSION" > "$target/Contents/Resources/opencode-cli.version"
+fi
 
 if [ "$bundle" = "OpenCode Browser Engine.app" ]; then
   check_plist "$target/Contents/Info.plist" "${bundle_id:-co.anomaly.opencode.browser-engine}" "opencode-browser-engine" "$version" "$version"
@@ -343,7 +390,12 @@ if [ -n "$dmg_out" ]; then
   mkdir -p "$(dirname "$dmg_out")" "$work/dmg"; rm -f "$dmg_out"
   /usr/bin/ditto "$target" "$work/dmg/$bundle"
   ln -s /Applications "$work/dmg/Applications"
-  hdiutil create -quiet -fs APFS -format ULFO -volname "${bundle%.app}" -srcfolder "$work/dmg" -ov "$dmg_out"
+  for try in 1 2 3; do
+    hdiutil create -quiet -fs APFS -format ULFO -volname "${bundle%.app}" -srcfolder "$work/dmg" -ov "$dmg_out" && break
+    rm -f "$dmg_out"
+    [ "$try" != 3 ] || die "hdiutil create failed for $dmg_out"
+    sleep 2
+  done
   if ! dry_run; then
     codesign --force --timestamp ${keychain_args[@]+"${keychain_args[@]}"} --sign "$identity" "$dmg_out"
     submit_notary "$dmg_out"

@@ -7,6 +7,17 @@
 #   engine-feed.sh --revoke <browser|office> <version> [version...]
 . "$(dirname "$0")/lib.sh"
 
+if [ "${1:-}" = --revoke-dispatch ]; then
+  raw=${2:-}
+  check_releaser "revoke sidecar engines"
+  check_exclusive_revoke_inputs revoke_engine "${REVOKE_DESKTOP:-}"
+  [[ "$raw" =~ ^(dev|latest):(browser|office):([0-9]+\.[0-9]+\.[0-9]+-[0-9]+(,[0-9]+\.[0-9]+\.[0-9]+-[0-9]+)*)$ ]] ||
+    die "Invalid revoke_engine '$raw'; expected <dev|latest>:<browser|office>:<X.Y.Z-R>[,<X.Y.Z-R>...]"
+  channel=${BASH_REMATCH[1]} kind=${BASH_REMATCH[2]}
+  IFS=, read -r -a vers <<< "${BASH_REMATCH[3]}"
+  exec env OPENCODE_CHANNEL="$channel" bash "$0" --revoke "$kind" "${vers[@]}"
+fi
+
 case "${OPENCODE_CHANNEL:-dev}" in
   latest) readonly ENGINE_CHANNEL="latest" ;;
   dev|pr) readonly ENGINE_CHANNEL="dev" ;;

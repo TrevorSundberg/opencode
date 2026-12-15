@@ -81,21 +81,50 @@ if ($Mode -eq 'PackEngines') {
 }
 
 if ($Mode -eq 'UnpackDesktop') {
-  $data = @('opencode-cli.version','notification-icon.png','LICENSE','THIRD_PARTY_NOTICES.md')
+  $cliDir = Join-Path $env:RUNNER_TEMP 'in\build-npm-windows'
+  $injectCli = Test-Path -LiteralPath $cliDir -PathType Container
+  $allowPE = if ($injectCli) { @('opencode-desktop.exe','opencode-desktop.dll') } else { @('opencode-desktop.exe','opencode-desktop.dll','opencode-cli.exe') }
+  $data = if ($injectCli) { @('notification-icon.png','LICENSE','THIRD_PARTY_NOTICES.md') } else { @('opencode-cli.version','notification-icon.png','LICENSE','THIRD_PARTY_NOTICES.md') }
+  $tarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
   foreach ($a in 'x64', 'arm64') {
+    $stage = Join-Path $env:RUNNER_TEMP "work\desktop-$a"
     & $PSCommandPath -Mode Unpack -Arch $a -BundleRoot '.' `
       -InputArchive (Join-Path $env:RUNNER_TEMP "in\build-desktop-windows-$a\unsigned-desktop-windows-$a.zip") `
-      -StageDir (Join-Path $env:RUNNER_TEMP "work\desktop-$a") `
-      -AllowPE @('opencode-desktop.exe','opencode-desktop.dll','opencode-cli.exe') `
-      -RequireMinStackExe 'opencode-desktop.exe' -AllowData $data -AllowI18n
+      -StageDir $stage -AllowPE $allowPE -RequireMinStackExe 'opencode-desktop.exe' -AllowData $data -AllowI18n
+    if ($injectCli) {
+      $cliTarget = if ($a -eq 'x64') { 'x64-baseline' } else { 'arm64' }
+      $tgz = Join-Path $cliDir "opencode-cli-windows-$cliTarget-$env:OPENCODE_VERSION.tgz"
+      if (-not (Test-Path -LiteralPath $tgz -PathType Leaf)) { throw "Missing CLI tarball: $tgz" }
+      $tmpCli = Join-Path $env:RUNNER_TEMP "cli-tmp-$a"
+      if (Test-Path -LiteralPath $tmpCli) { Remove-Item -Recurse -Force -LiteralPath $tmpCli }
+      New-Item -ItemType Directory -Force -Path $tmpCli | Out-Null
+      try {
+        & $tarExe -xzf $tgz -C $tmpCli package/bin/opencode.exe
+        if ($LASTEXITCODE -ne 0) { throw "Failed to extract opencode.exe from $tgz" }
+        Assert-NoReparse $tmpCli
+        $cliExe = Join-Path $tmpCli 'package\bin\opencode.exe'
+        if (-not (Test-Path -LiteralPath $cliExe -PathType Leaf)) { throw "Missing package/bin/opencode.exe in $tgz" }
+        $b = [IO.File]::ReadAllBytes($cliExe)
+        if ($b.Length -lt 0x100) { throw "Truncated injected CLI PE: $cliExe" }
+        $off = [BitConverter]::ToInt32($b, 0x3C)
+        if ($off -lt 0 -or ($off + 104) -gt $b.Length -or [BitConverter]::ToUInt32($b, $off) -ne 0x00004550) { throw "Invalid injected CLI PE header: $cliExe" }
+        $expectedMachine = if ($a -eq 'arm64') { [uint16]0xAA64 } else { [uint16]0x8664 }
+        $machine = [BitConverter]::ToUInt16($b, $off + 4); $optMagic = [BitConverter]::ToUInt16($b, $off + 24)
+        if ($machine -ne $expectedMachine -or $optMagic -ne 0x20B) { throw "Injected CLI PE arch/magic mismatch for $a (machine=0x$($machine.ToString('x4')) magic=0x$($optMagic.ToString('x')))" }
+        Copy-Item -LiteralPath $cliExe -Destination (Join-Path $stage 'opencode-cli.exe') -Force
+        [IO.File]::WriteAllText((Join-Path $stage 'opencode-cli.version'), "$env:OPENCODE_VERSION`n", [Text.UTF8Encoding]::new($false))
+      } finally {
+        if (Test-Path -LiteralPath $tmpCli) { Remove-Item -Recurse -Force -LiteralPath $tmpCli }
+      }
+    }
   }
   return
 }
 if ($Mode -eq 'PackDesktop') {
-  $out = Join-Path $env:RUNNER_TEMP 'out'
   foreach ($a in 'x64', 'arm64') {
     & $PSCommandPath -Mode Pack -BundleRoot '.' -StageDir (Join-Path $env:RUNNER_TEMP "work\desktop-$a") `
-      -OutTarZst "$out\opencode-desktop-win-$a.tar.zst" -OutZip "$out\opencode-desktop-win-$a.zip"
+      -OutTarZst "$env:RUNNER_TEMP\out-zst-$a\opencode-desktop-win-$a.tar.zst" `
+      -OutZip "$env:RUNNER_TEMP\out-zip\opencode-desktop-win-$a.zip"
   }
   return
 }
