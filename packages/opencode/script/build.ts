@@ -132,7 +132,17 @@ const targets = singleFlag
 
       return true
     })
-  : allTargets
+  : process.env.OPENCODE_TARGETS
+    ? allTargets.filter((item) =>
+        process.env
+          .OPENCODE_TARGETS!.split(",")
+          .includes(
+            [item.os === "win32" ? "windows" : item.os, item.arch, item.avx2 === false ? "baseline" : undefined, item.abi]
+              .filter(Boolean)
+              .join("-"),
+          ),
+      )
+    : allTargets
 
 await $`rm -rf dist`
 
