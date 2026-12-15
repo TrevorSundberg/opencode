@@ -150,9 +150,9 @@ jobs:
             mv "$stem.deb" "$RUNNER_TEMP/out/opencode-desktop-linux-amd64.deb"
             mv "$stem.rpm" "$RUNNER_TEMP/out/opencode-desktop-linux-x86_64.rpm"
             mv "$stem.tar.zst" "$RUNNER_TEMP/out/opencode-desktop-linux-x86_64.tar.zst"
-            cargo build --locked --profile "$PROFILE" -p update-delta --features cli
+            cargo build --locked --profile release-thin -p update-delta --features cli
             mkdir -p "$RUNNER_TEMP/delta-bin"
-            cp "target/$PROFILE/update-delta" "$RUNNER_TEMP/delta-bin/update-delta"
+            cp target/release-thin/update-delta "$RUNNER_TEMP/delta-bin/update-delta"
           else
             mv "$stem.AppImage" "$RUNNER_TEMP/out/opencode-desktop-linux-arm64.AppImage"
             mv "$stem.deb" "$RUNNER_TEMP/out/opencode-desktop-linux-arm64.deb"
@@ -192,7 +192,7 @@ jobs:
         shell: pwsh
         env:
           ARCH: ${{ matrix.arch }}
-          WIN_PROFILE: ${{ inputs.channel == 'latest' && 'release' || 'release-quick' }}
+          WIN_PROFILE: ${{ inputs.channel == 'latest' && 'release' || 'release-thin' }}
           OPENCODE_RUNE_BUNDLE_CLI: ${{ inputs.bundle_cli && '1' || '0' }}
         run: |
           Add-Type -AssemblyName System.IO.Compression.FileSystem

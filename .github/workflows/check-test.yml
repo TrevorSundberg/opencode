@@ -1,14 +1,13 @@
 name: check-test
 
 # Pull requests run the fast tier: the affected unit tests on Linux. The full tier — unit tests on Windows and the
-# compiled builds on both OSes — runs on pushes to dev and beta and on nightly and manual runs. A stable release also
+# compiled builds on both OSes — runs on pushes to dev and on nightly and manual runs. A stable release also
 # runs it through release.yml's gate, with unit tests on Linux only. A manual dispatch with `packages` set runs only
 # those workspace packages' unit tests on Linux.
 on:
   push:
     branches:
       - dev
-      - beta
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
@@ -26,7 +25,7 @@ on:
 
 concurrency:
   # A new push to a pull request cancels its stale run. Every push and manual run keeps its own group, so each
-  # dev and beta commit gets a verdict.
+  # dev commit gets a verdict.
   group: ${{ case(github.event_name == 'pull_request', format('{0}-{1}', github.workflow, github.event.pull_request.number), format('{0}-{1}', github.workflow, github.run_id)) }}
   cancel-in-progress: true
 
