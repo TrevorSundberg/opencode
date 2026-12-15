@@ -357,3 +357,62 @@ check_exclusive_revoke_inputs() {
     die "Do not combine $name with bump, version, staging_percentage, release_notes, target, or another revoke input"
   fi
 }
+
+npm_expected_packages() {
+  local channel=${1:-latest} targets target lib out="@opencode/cli"
+  targets="linux-arm64 linux-x64 linux-x64-baseline linux-arm64-musl linux-x64-musl linux-x64-baseline-musl darwin-arm64 darwin-x64 darwin-x64-baseline windows-arm64 windows-x64 windows-x64-baseline"
+  for target in $targets; do out="$out @opencode/cli-$target"; done
+  for lib in schema codemode theme ai util protocol client plugin plugin-browser core simulation server sdk ui; do out="$out @opencode/$lib"; done
+  if [ "$channel" != latest ]; then
+    out="$out @opencode/cli-node"
+    for target in linux-arm64 linux-x64 darwin-arm64 windows-arm64 windows-x64; do out="$out @opencode/cli-node-$target"; done
+  fi
+  printf '%s' "$out"
+}
+
+check_no_downgrade() {
+  local name=$1 live_ver=$2 target_ver=$3 cmp
+  [ -n "$live_ver" ] || return 0
+  [ "$live_ver" = "$target_ver" ] && return 0
+  case "$target_ver" in 0.0.0-pr-*) return 0 ;; esac
+  cmp=$(jq -rn --arg live "$live_ver" --arg target "$target_ver" '
+    def parse_dev:
+      if test("^0\\.0\\.0-dev-[0-9]+(\\.[0-9]+)?$") then
+        (sub("^0\\.0\\.0-dev-"; "") | split(".") | [ (.[0] | tonumber), (if length > 1 then (.[1] | tonumber) else 1 end) ])
+      else null end;
+    def parse_pre:
+      split(".") | map(if test("^[0-9]+$") then [0, tonumber] else [1, .] end);
+    def parse_semver:
+      if test("^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$") then
+        capture("^(?<maj>[0-9]+)\\.(?<min>[0-9]+)\\.(?<pat>[0-9]+)(?:-(?<pre>[0-9A-Za-z.-]+))?$")
+        | [(.maj | tonumber), (.min | tonumber), (.pat | tonumber), (if .pre == null then [1] else [0, (.pre | parse_pre)] end)]
+      else null end;
+    def cmp_pre($a; $b):
+      if ($a | length) == 0 and ($b | length) == 0 then 0
+      elif ($a | length) == 0 then -1
+      elif ($b | length) == 0 then 1
+      elif $a[0] < $b[0] then -1
+      elif $a[0] > $b[0] then 1
+      else cmp_pre($a[1:]; $b[1:]) end;
+    def cmp_sv($a; $b):
+      if $a[0:3] < $b[0:3] then -1
+      elif $a[0:3] > $b[0:3] then 1
+      elif $a[3][0] != $b[3][0] then ($a[3][0] - $b[3][0])
+      elif $a[3][0] == 1 then 0
+      else cmp_pre($a[3][1]; $b[3][1]) end;
+    ($live | parse_dev) as $ld | ($target | parse_dev) as $td |
+    if $ld != null and $td != null then
+      if $ld > $td then "downgrade" else "ok" end
+    else
+      ($live | parse_semver) as $ls | ($target | parse_semver) as $ts |
+      if $ls == null or $ts == null then "invalid"
+      elif cmp_sv($ls; $ts) > 0 then "downgrade"
+      else "ok" end
+    end
+  ' | tr -d '\r') || die "Could not compare $name versions (live=$live_ver, target=$target_ver)"
+  case "$cmp" in
+    ok) return 0 ;;
+    downgrade) die "Live $name version $live_ver is newer than $target_ver; refusing to downgrade" ;;
+    *) die "Could not compare $name versions (live=$live_ver, target=$target_ver)" ;;
+  esac
+}

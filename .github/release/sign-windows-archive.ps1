@@ -32,7 +32,26 @@ function Assert-NoReparse([string]$Path) {
   }
 }
 
+function Assert-EngineVersions {
+  if ($env:BROWSER_CEF -eq 'true' -or $env:BROWSER_ENGINE -eq 'true') {
+    if ($env:CEF_VERSION -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+      throw "Invalid CEF_VERSION: '$env:CEF_VERSION'"
+    }
+  }
+  if ($env:BROWSER_ENGINE -eq 'true') {
+    if ($env:BROWSER_VERSION -notmatch '^[0-9]+(\.[0-9]+){3}$') {
+      throw "Invalid BROWSER_VERSION: '$env:BROWSER_VERSION'"
+    }
+  }
+  if ($env:OFFICE_ENGINE -eq 'true') {
+    if ($env:OFFICE_VERSION -notmatch '^[0-9]+(\.[0-9]+){3}$') {
+      throw "Invalid OFFICE_VERSION: '$env:OFFICE_VERSION'"
+    }
+  }
+}
+
 if ($Mode -eq 'UnpackEngines') {
+  Assert-EngineVersions
   $cefData = @('CREDITS.html','LICENSE.txt','chrome_100_percent.pak','chrome_200_percent.pak','icudtl.dat','resources.pak','v8_context_snapshot.bin')
   foreach ($a in 'x64', 'arm64') {
     $in = Join-Path $env:RUNNER_TEMP "in\build-engines-windows-$a"
@@ -59,6 +78,7 @@ if ($Mode -eq 'UnpackEngines') {
   return
 }
 if ($Mode -eq 'PackEngines') {
+  Assert-EngineVersions
   $out = Join-Path $env:RUNNER_TEMP 'out'
   foreach ($a in 'x64', 'arm64') {
     if ($env:BROWSER_CEF -eq 'true') {
@@ -98,8 +118,12 @@ if ($Mode -eq 'UnpackDesktop') {
       -InputArchive (Join-Path $env:RUNNER_TEMP "in\build-desktop-windows-$a\unsigned-desktop-windows-$a.zip") `
       -StageDir $stage -AllowPE $allowPE -RequireMinStackExe 'opencode-desktop.exe' -AllowData $data -AllowI18n
     if ($injectCli) {
+      $cliVer = if ($env:CLI_VERSION) { $env:CLI_VERSION } else { $env:OPENCODE_VERSION }
+      if ($cliVer -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+        throw "Invalid CLI version: '$cliVer'"
+      }
       $cliTarget = if ($a -eq 'x64') { 'x64-baseline' } else { 'arm64' }
-      $tgz = Join-Path $cliDir "opencode-cli-windows-$cliTarget-$env:OPENCODE_VERSION.tgz"
+      $tgz = Join-Path $cliDir "opencode-cli-windows-$cliTarget-$cliVer.tgz"
       if (-not (Test-Path -LiteralPath $tgz -PathType Leaf)) { throw "Missing CLI tarball: $tgz" }
       # Validate tar metadata and paths before streaming the CLI binary directly to memory (never extract untrusted tarballs to disk).
       $tvEntries = @(& $tarExe -tvzf $tgz | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
@@ -107,6 +131,7 @@ if ($Mode -eq 'UnpackDesktop') {
       $tEntries = @(& $tarExe -tzf $tgz | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
       if ($LASTEXITCODE -ne 0 -or $tEntries.Count -ne $tvEntries.Count) { throw "Failed to list CLI tarball paths: $tgz" }
       $foundCli = $false
+      $seenEntries = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
       for ($i = 0; $i -lt $tEntries.Count; $i++) {
         $meta = $tvEntries[$i]
         $entryPath = $tEntries[$i]
@@ -114,11 +139,21 @@ if ($Mode -eq 'UnpackDesktop') {
         if ($entryPath.StartsWith('/') -or $entryPath.StartsWith('\') -or $entryPath.Contains('\') -or $entryPath.Contains(':')) {
           throw "Refusing unsafe tar path in ${tgz}: $entryPath"
         }
-        $segs = $entryPath.TrimEnd('/').Split('/')
+        $norm = $entryPath.TrimEnd('/')
+        $segs = $norm.Split('/')
         if (($segs -contains '') -or ($segs -contains '.') -or ($segs -contains '..')) {
           throw "Refusing unsafe tar path segment in ${tgz}: $entryPath"
         }
-        if ($entryPath -eq 'package/bin/opencode.exe') {
+        if ($norm -ne 'package' -and -not $norm.StartsWith('package/')) {
+          throw "Refusing tar entry outside package/ in ${tgz}: $entryPath"
+        }
+        if (-not $seenEntries.Add($norm)) {
+          throw "Duplicate tar entry in ${tgz}: $entryPath"
+        }
+        if ($norm.StartsWith('package/bin/opencode.exe/')) {
+          throw "Refusing prefix-matching tar entry in ${tgz}: $entryPath"
+        }
+        if ($norm -eq 'package/bin/opencode.exe') {
           if ($meta[0] -ne '-') { throw "Refusing non-regular package/bin/opencode.exe in ${tgz}: $meta" }
           if ($foundCli) { throw "Duplicate package/bin/opencode.exe entry in $tgz" }
           $foundCli = $true
@@ -129,6 +164,7 @@ if ($Mode -eq 'UnpackDesktop') {
       $psi.UseShellExecute = $false
       $psi.RedirectStandardOutput = $true
       $psi.RedirectStandardError = $true
+      $psi.ArgumentList.Add('--fast-read')
       $psi.ArgumentList.Add('-xzOf')
       $psi.ArgumentList.Add($tgz)
       $psi.ArgumentList.Add('package/bin/opencode.exe')
@@ -152,7 +188,7 @@ if ($Mode -eq 'UnpackDesktop') {
       $machine = [BitConverter]::ToUInt16($b, $off + 4); $optMagic = [BitConverter]::ToUInt16($b, $off + 24)
       if ($machine -ne $expectedMachine -or $optMagic -ne 0x20B) { throw "Injected CLI PE arch/magic mismatch for $a (machine=0x$($machine.ToString('x4')) magic=0x$($optMagic.ToString('x')))" }
       [IO.File]::WriteAllBytes((Join-Path $stage 'opencode-cli.exe'), $b)
-      [IO.File]::WriteAllText((Join-Path $stage 'opencode-cli.version'), "$env:OPENCODE_VERSION`n", [Text.UTF8Encoding]::new($false))
+      [IO.File]::WriteAllText((Join-Path $stage 'opencode-cli.version'), "$cliVer`n", [Text.UTF8Encoding]::new($false))
     }
   }
   return

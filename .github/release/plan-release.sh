@@ -106,8 +106,25 @@ if [ "$channel" = latest ]; then
   if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || [[ "$version" == 0.0.0-* ]]; then
     die "Invalid release version: $version"
   fi
-  status=$(curl -sS -o /dev/null -w '%{http_code}' "$npm_registry/@opencode%2fcli/$version")
-  [ "$status" != 200 ] || die "@opencode/cli@$version is already published"
+  expected_pkgs=$(npm_expected_packages latest)
+  pids=()
+  failed=false
+  for pkg in $expected_pkgs; do
+    (
+      enc=${pkg/\//%2f}
+      status=$(fetch_url "$npm_registry/$enc/$version" /dev/null)
+      [ "$status" != 200 ] || die "$pkg@$version is already published"
+      [ "$status" = 404 ] || die "Could not check $pkg@$version on $npm_registry (HTTP $status)"
+    ) &
+    pids+=("$!")
+    if [ "${#pids[@]}" -ge 8 ]; then
+      for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" || failed=true; done
+      pids=()
+      [ "$failed" = false ] || exit 1
+    fi
+  done
+  for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" || failed=true; done
+  [ "$failed" = false ] || exit 1
 fi
 
 # What each channel + target builds and publishes.

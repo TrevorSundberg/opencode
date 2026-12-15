@@ -12,6 +12,10 @@ inputs:
     description: Require every artifact to match a reported digest (deploy jobs set this)
     required: false
     default: "false"
+  expected-count:
+    description: Optional exact number of declared name=digest pairs (prevents untrusted output smuggling)
+    required: false
+    default: ""
   path:
     description: Directory to unpack and verify into (defaults to $RUNNER_TEMP/in)
     required: false
@@ -29,3 +33,4 @@ runs:
         DEST_PATH: ${{ inputs.path || format('{0}/in', runner.temp) }}
         OPENCODE_DIGESTS: ${{ inputs.digests }}
         OPENCODE_REQUIRE_DIGESTS: ${{ inputs.require-digests }}
+        OPENCODE_EXPECTED_COUNT: ${{ inputs.expected-count }}

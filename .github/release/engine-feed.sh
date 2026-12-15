@@ -363,6 +363,20 @@ cmd_publish() {
       die "Assembled office-engine targets incomplete"
   fi
 
+  # Re-read the live index immediately before publish_update so a concurrent revoke-engine is never overwritten.
+  local idx_recheck="$work/live-recheck.json" recheck_status recheck_rev
+  recheck_status=$(fetch_url "$url" "$idx_recheck")
+  if [ "$recheck_status" = 200 ]; then
+    assert_authoritative_envelope "$artifact_name" "$url" "$idx_recheck"
+    check_not_revoked "$kind" "$release_ver" "$idx_recheck"
+    recheck_rev=$(jq -ce "$JQ_VER_LIB"'(if valid_rev_slots then . else error("invalid revoked_versions") end) | [revoked_raw[] | (norm_ver // .)] | unique' "$idx_recheck" | tr -d '\r') ||
+      die "Failed to re-verify revoked_versions from $url"
+    [ "$(jq -c '.' <<< "$revoked" | tr -d '\r')" = "$recheck_rev" ] ||
+      die "Live $artifact_name revoked_versions changed during publish; aborting to preserve concurrent revoke"
+  elif [ "$recheck_status" != 404 ]; then
+    die "Live index re-check $url returned HTTP $recheck_status"
+  fi
+
   metadata=$(jq -n --arg notes_url "https://github.com/anomalyco/opencode" \
     --argjson targets "$targets" --argjson history "$history" --argjson revoked "$revoked" \
     '{notes_url: $notes_url, targets: $targets, history: $history, revoked_versions: $revoked}')

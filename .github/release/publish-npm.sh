@@ -1,19 +1,60 @@
 #!/usr/bin/env bash
 # publish-npm.sh <build-npm dir> <signed dir>...: publishes every release tarball to npm with OPENCODE_NPM_TAG.
 # Names, the version and the package set come from this script, never from the tarballs: each tarball's
-# package.json is read as data and must match. macOS and Windows CLI packages must come from a signed dir.
+# entries and package.json are strictly validated as data and must match. macOS and Windows CLI packages must
+# come from a signed dir.
 . "$(dirname "$0")/lib.sh"
 
 npm_dir=$1
 shift
-targets="linux-arm64 linux-x64 linux-x64-baseline linux-arm64-musl linux-x64-musl linux-x64-baseline-musl darwin-arm64 darwin-x64 darwin-x64-baseline windows-arm64 windows-x64 windows-x64-baseline"
-expected="@opencode/cli"
-for target in $targets; do expected="$expected @opencode/cli-$target"; done
-for lib in schema codemode theme ai util protocol client plugin plugin-browser core simulation server sdk ui; do expected="$expected @opencode/$lib"; done
-if [ "$OPENCODE_CHANNEL" != latest ]; then
-  expected="$expected @opencode/cli-node"
-  for target in linux-arm64 linux-x64 darwin-arm64 windows-arm64 windows-x64; do expected="$expected @opencode/cli-node-$target"; done
-fi
+expected=$(npm_expected_packages "$OPENCODE_CHANNEL")
+
+validate_npm_tarball() {
+  local file=$1 tv_file t_file seen tv_count t_count pkg_count=0 line type path norm
+  tv_file=$(mktemp) || die "Failed to create temporary file"
+  t_file=$(mktemp) || { rm -f "$tv_file"; die "Failed to create temporary file"; }
+  seen=$(mktemp) || { rm -f "$tv_file" "$t_file"; die "Failed to create temporary file"; }
+  tar -tvzf "$file" > "$tv_file" || { rm -f "$tv_file" "$t_file" "$seen"; die "Failed to inspect tarball metadata: $file"; }
+  tar -tzf "$file" > "$t_file" || { rm -f "$tv_file" "$t_file" "$seen"; die "Failed to list tarball entries: $file"; }
+  tv_count=$(wc -l < "$tv_file" | tr -d ' ')
+  t_count=$(wc -l < "$t_file" | tr -d ' ')
+  if [ "$t_count" -eq 0 ] || [ "$t_count" -ne "$tv_count" ]; then
+    rm -f "$tv_file" "$t_file" "$seen"
+    die "Invalid or empty npm tarball: $file"
+  fi
+  while IFS= read -r line <&3 && IFS= read -r path <&4; do
+    type=${line:0:1}
+    case "$type" in
+      -|d) ;;
+      *) rm -f "$tv_file" "$t_file" "$seen"; die "Disallowed tar entry type '$type' in $file: $path" ;;
+    esac
+    case "$path" in
+      /*|\\*|*\\*|*$'\r'*) rm -f "$tv_file" "$t_file" "$seen"; die "Unsafe tar path in $file: $path" ;;
+    esac
+    norm=${path%/}
+    case "$norm" in
+      package|package/*) ;;
+      *) rm -f "$tv_file" "$t_file" "$seen"; die "Tar entry outside package/ in $file: $path" ;;
+    esac
+    case "/$norm/" in
+      *//*|*/./*|*/../*) rm -f "$tv_file" "$t_file" "$seen"; die "Unsafe tar path segment in $file: $path" ;;
+    esac
+    if [ "$norm" = "package/package.json" ]; then
+      [ "$type" = "-" ] || { rm -f "$tv_file" "$t_file" "$seen"; die "package/package.json is not a regular file in $file"; }
+      pkg_count=$((pkg_count + 1))
+    fi
+    printf '%s\n' "$norm" >> "$seen"
+  done 3<"$tv_file" 4<"$t_file"
+  if [ "$pkg_count" -ne 1 ]; then
+    rm -f "$tv_file" "$t_file" "$seen"
+    die "Expected exactly 1 package/package.json in $file (found $pkg_count)"
+  fi
+  if [ "$(LC_ALL=C sort -u "$seen" | wc -l | tr -d ' ')" -ne "$t_count" ]; then
+    rm -f "$tv_file" "$t_file" "$seen"
+    die "Duplicate entry path in npm tarball: $file"
+  fi
+  rm -f "$tv_file" "$t_file" "$seen"
+}
 
 shopt -s nullglob
 if ! dry_run; then
@@ -35,9 +76,13 @@ for dir in "$@"; do files+=("$dir"/*.tgz); done
 files+=("$npm_dir"/*.tgz)
 list=$(mktemp) || die "Failed to create temporary file"
 for file in ${files[@]+"${files[@]}"}; do
-  IFS=$'\t' read -r name version config install < <(tar -xzOf "$file" package/package.json |
-    jq -r '[.name, .version, ((.publishConfig // {}) | keys - ["access"] | length > 0),
-      ((.scripts // {}) | (has("preinstall") or has("install") or has("postinstall")))] | @tsv')
+  validate_npm_tarball "$file"
+  manifest_tsv=$(tar -xzOf "$file" package/package.json |
+    jq -ser 'if length != 1 then error("expected single package.json") else .[0] |
+      [.name, .version, ((.publishConfig // {}) | keys - ["access"] | length > 0),
+       ((.scripts // {}) | (has("preinstall") or has("install") or has("postinstall")))] | @tsv end' | tr -d '\r') ||
+    die "Failed to parse single package/package.json from $file"
+  IFS=$'\t' read -r name version config install <<< "$manifest_tsv"
   # shellcheck disable=SC2086 # $expected is a word list
   printf '%s\n' $expected | grep -qxF -- "$name" || die "Unexpected package $name in $file"
   # The signed copy of a macOS or Windows CLI package replaces the unsigned one from the build.
@@ -79,13 +124,17 @@ flags=(--tag "$OPENCODE_NPM_TAG" --access public --ignore-scripts)
 if dry_run; then flags+=(--dry-run); else flags+=(--provenance); fi
 
 publish_one() {
-  local name=$1 file=$2 work
+  local name=$1 file=$2 work local_integrity remote_integrity
   work=$(mktemp -d) || die "Failed to create temporary directory for $name"
+  local_integrity="sha512-$(openssl dgst -sha512 -binary "$file" | base64 | tr -d '\r\n')"
   (
     trap 'rm -rf "$work"' EXIT
     cd "$work"
-    if ! dry_run && npm view "$name@$OPENCODE_VERSION" version > /dev/null 2>&1; then
-      echo "already published $name@$OPENCODE_VERSION"
+    if ! dry_run && npm view --prefer-online "$name@$OPENCODE_VERSION" version > /dev/null 2>&1; then
+      remote_integrity=$(npm view --prefer-online "$name@$OPENCODE_VERSION" dist.integrity 2>/dev/null | tr -d ' \t\r\n')
+      [ -n "$remote_integrity" ] && [ "$remote_integrity" = "$local_integrity" ] ||
+        die "$name@$OPENCODE_VERSION is already published with mismatched integrity (remote=${remote_integrity:-missing}, local=$local_integrity)"
+      echo "already published $name@$OPENCODE_VERSION (integrity verified)"
       exit 0
     fi
     npm publish "$file" --cache "$work/cache" ${flags[@]+"${flags[@]}"}

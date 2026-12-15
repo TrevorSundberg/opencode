@@ -7,9 +7,63 @@
 
 assets=$(mktemp -d)
 trap 'rm -rf "$assets" "$assets.md" "$assets.err"' EXIT
+expected_dirs="build-archives sign-macos sign-windows sign-desktop-macos-arm64 sign-desktop-macos-x64 sign-desktop-windows build-desktop-linux-x64 build-desktop-linux-arm64"
+seen_dirs=" "
 for dir in "$@"; do
-  find "$dir" -maxdepth 1 -type f \( -name 'opencode-*.zip' -o -name 'opencode-*.tar.gz' -o -name 'opencode-desktop-*' \) \
-    ! -name '*.tgz' ! -name '*.app.tar' ! -name '*.tar.zst' ! -name '*.ocpatch' -exec cp {} "$assets/" \;
+  [ -d "$dir" ] || die "Release artifact path is not a directory: $dir"
+  dname=$(basename "$dir")
+  case "$seen_dirs" in
+    *" $dname "*) die "Duplicate release artifact directory: $dname" ;;
+  esac
+  seen_dirs+="$dname "
+  case "$dname" in
+    build-archives)
+      allow=(
+        opencode-linux-arm64.tar.gz
+        opencode-linux-x64.tar.gz
+        opencode-linux-x64-baseline.tar.gz
+        opencode-linux-arm64-musl.tar.gz
+        opencode-linux-x64-musl.tar.gz
+        opencode-linux-x64-baseline-musl.tar.gz
+      )
+      ;;
+    sign-macos)
+      allow=(opencode-darwin-arm64.zip opencode-darwin-x64.zip opencode-darwin-x64-baseline.zip)
+      ;;
+    sign-windows)
+      allow=(opencode-windows-arm64.zip opencode-windows-x64.zip opencode-windows-x64-baseline.zip)
+      ;;
+    sign-desktop-macos-arm64)
+      allow=(opencode-desktop-mac-arm64.zip opencode-desktop-mac-arm64.dmg)
+      ;;
+    sign-desktop-macos-x64)
+      allow=(opencode-desktop-mac-x64.zip opencode-desktop-mac-x64.dmg)
+      ;;
+    sign-desktop-windows)
+      allow=(opencode-desktop-win-x64.exe opencode-desktop-win-arm64.exe)
+      ;;
+    build-desktop-linux-x64)
+      allow=(opencode-desktop-linux-x86_64.AppImage opencode-desktop-linux-amd64.deb opencode-desktop-linux-x86_64.rpm)
+      ;;
+    build-desktop-linux-arm64)
+      allow=(opencode-desktop-linux-arm64.AppImage opencode-desktop-linux-arm64.deb opencode-desktop-linux-aarch64.rpm)
+      ;;
+    *)
+      die "Unexpected release artifact directory: $dname"
+      ;;
+  esac
+  for f in "${allow[@]}"; do
+    src="$dir/$f"
+    [ -f "$src" ] && [ ! -L "$src" ] && [ -s "$src" ] || die "Missing expected release asset $dname/$f"
+    [ ! -e "$assets/$f" ] || die "Duplicate release asset basename: $f"
+    cp "$src" "$assets/$f"
+  done
+done
+for req_dir in $expected_dirs; do
+  case "$seen_dirs" in
+    *" $req_dir "*) ;;
+    *) die "Missing required release artifact directory: $req_dir" ;;
+  esac
 done
 (export LC_ALL=C; cd "$assets" && sha256 -- * > SHA256SUMS && cat SHA256SUMS)
 printf '%s\n' "${OPENCODE_RELEASE_NOTES:-}" > "$assets.md"

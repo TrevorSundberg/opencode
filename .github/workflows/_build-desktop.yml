@@ -70,6 +70,7 @@ jobs:
           path: ${{ runner.temp }}/in-cli
           digests: build-cli-linux-${{ matrix.arch }}=${{ matrix.arch == 'x64' && inputs.cli_x64_digest || inputs.cli_arm64_digest }}
           require-digests: "true"
+          expected-count: "1"
 
       - name: Download same-run Linux engines
         if: inputs.os == 'linux' && (inputs.browser_engine || inputs.office_engine)
@@ -79,6 +80,7 @@ jobs:
           path: ${{ runner.temp }}/in-engines
           digests: build-engines-linux-${{ matrix.arch }}=${{ matrix.arch == 'x64' && inputs.engine_digest_linux_x64 || inputs.engine_digest_linux_arm64 }}
           require-digests: "true"
+          expected-count: "1"
 
       - name: Install Rust toolchain
         working-directory: packages/desktop

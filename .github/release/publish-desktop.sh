@@ -230,6 +230,10 @@ cmd_publish() {
   printf '[]\n' > "$work/revoked.json"
   feed_kind=$(read_desktop_feed "$feed_url" "$live" "$wire_channel" "$OPENCODE_VERSION")
   if [ "$feed_kind" != empty ]; then
+    local live_ver
+    live_ver=$(jq -er '.version | select(type == "string" and length > 0)' "$live" | tr -d '\r') ||
+      die "Missing .version in live desktop feed $feed_url"
+    check_no_downgrade desktop "$live_ver" "$OPENCODE_VERSION"
     jq -c '[(.metadata.revoked_versions // []), (.metadata.revokedVersions // []), (.revoked_versions // []), (.revokedVersions // [])] | add | unique' "$live" > "$work/revoked.json"
   fi
   if [ "$feed_kind" = rune ]; then
@@ -256,7 +260,7 @@ cmd_publish() {
     local js verified_json="$work/verified-patches.json"
     js=$(command -v node || command -v bun) || die "node or bun is required to verify delta patches"
     cat <<'NODE_EOF' > "$work/verify-deltas.cjs"
-      const { createHash } = require("node:crypto"), { spawnSync } = require("node:child_process"), fs = require("node:fs"), zlib = require("node:zlib");
+      const { createHash } = require("node:crypto"), { spawnSync } = require("node:child_process"), fs = require("node:fs"), os = require("node:os"), path = require("node:path"), zlib = require("node:zlib");
       const die = (m) => { console.error(m); process.exit(1); };
       const [pjson, pdir, ver, outPath, ...specs] = process.argv.slice(2);
       const zstInfo = {};
@@ -265,56 +269,163 @@ cmd_publish() {
         zstInfo[k] = [b.length, createHash("sha256").update(b).digest("hex"), p];
       }
       const hasZstd = spawnSync("bash", ["-c", "command -v zstd >/dev/null 2>&1"]).status === 0;
-      const listTarZst = (p) => {
+      const decompressToTmp = (p) => {
+        const tmp = path.join(os.tmpdir(), "verify-delta-" + process.pid + "-" + Math.random().toString(16).slice(2) + ".tar");
         if (hasZstd) {
-          const r = spawnSync("bash", ["-c", "set -euo pipefail; t=$(mktemp); trap 'rm -f \"$t\"' EXIT; zstd -dc \"$1\" > \"$t\"; tar -tf \"$t\"", "_", p], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
-          if (r.error || r.status !== 0) die("failed to list " + p + ": " + (r.stderr || r.error));
-          return r.stdout;
+          const r = spawnSync("zstd", ["-dc", p, "-o", tmp], { encoding: "utf8" });
+          if (r.error || r.status !== 0) die("zstd decompress failed for " + p + ": " + (r.stderr || r.error));
+          return tmp;
         }
         if (typeof zlib.zstdDecompressSync === "function") {
-          const tarBuf = zlib.zstdDecompressSync(fs.readFileSync(p));
-          const t = spawnSync("tar", ["-tf", "-"], { input: tarBuf, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
-          if (t.error || t.status !== 0) die("tar -tf failed for " + p + ": " + (t.stderr || t.error));
-          return t.stdout;
+          fs.writeFileSync(tmp, zlib.zstdDecompressSync(fs.readFileSync(p)));
+          return tmp;
         }
-        const direct = spawnSync("tar", ["--zstd", "-tf", p], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
-        if (direct.error || direct.status !== 0) die("failed to list " + p + ": " + (direct.stderr || direct.error));
-        return direct.stdout;
+        die("zstd CLI or zlib.zstdDecompressSync is required to verify signed target archive " + p);
       };
-      const tarFilesCache = {};
-      const tarFilesFor = (k, p) => {
-        if (tarFilesCache[k]) return tarFilesCache[k];
-        const norm = [];
-        for (const raw of listTarZst(p).split(/\r?\n/)) {
-          const s = raw.replace(/^(?:\.\/)+/, "");
-          if (!s || s === "." || s.endsWith("/")) continue;
-          norm.push(s);
+      const readStr = (buf, off, len) => {
+        let end = off;
+        const max = off + len;
+        while (end < max && buf[end] !== 0) end++;
+        return buf.subarray(off, end).toString("utf8");
+      };
+      const parseNum = (buf, off, len) => {
+        if ((buf[off] & 0x80) !== 0) {
+          let v = 0n;
+          for (let i = 1; i < len; i++) v = (v << 8n) | BigInt(buf[off + i]);
+          return Number(v);
         }
-        let out = norm;
-        if (k.startsWith("macos-")) {
-          let root = null;
-          out = [];
-          for (const s of norm) {
-            const slash = s.indexOf("/");
-            if (slash <= 0) die("unexpected top-level macOS archive entry in " + p + ": " + s);
-            const head = s.slice(0, slash);
-            if (!head.endsWith(".app")) die("unexpected macOS bundle root in " + p + ": " + head);
-            if (root === null) root = head;
-            else if (root !== head) die("multiple macOS .app roots in " + p + ": " + root + " vs " + head);
-            out.push(s.slice(slash + 1));
+        const s = readStr(buf, off, len).trim();
+        return s ? parseInt(s, 8) : 0;
+      };
+      const parsePax = (buf) => {
+        const out = {};
+        let i = 0;
+        while (i < buf.length) {
+          const sp = buf.indexOf(0x20, i);
+          if (sp <= i) break;
+          const recLen = parseInt(buf.subarray(i, sp).toString("ascii"), 10);
+          if (!Number.isFinite(recLen) || recLen <= 0 || i + recLen > buf.length) break;
+          const body = buf.subarray(sp + 1, i + recLen - 1).toString("utf8");
+          const eq = body.indexOf("=");
+          if (eq > 0) out[body.slice(0, eq)] = body.slice(eq + 1);
+          i += recLen;
+        }
+        return out;
+      };
+      const readExact = (fd, buf, len) => {
+        let got = 0;
+        while (got < len) {
+          const n = fs.readSync(fd, buf, got, len - got, null);
+          if (n === 0) return got;
+          got += n;
+        }
+        return got;
+      };
+      const tarManifestCache = {};
+      const tarManifestFor = (k, p) => {
+        if (tarManifestCache[k]) return tarManifestCache[k];
+        const tmp = decompressToTmp(p);
+        const manifest = new Map();
+        let macRoot = null;
+        const fd = fs.openSync(tmp, "r");
+        try {
+          const hdr = Buffer.alloc(512);
+          const scratch = Buffer.alloc(65536);
+          let pax = null, gnuName = null, gnuLink = null;
+          for (;;) {
+            const n = readExact(fd, hdr, 512);
+            if (n === 0) break;
+            if (n !== 512) die("truncated tar header in " + p);
+            let allZero = true;
+            for (let i = 0; i < 512; i++) if (hdr[i] !== 0) { allZero = false; break; }
+            if (allZero) break;
+            const tf = String.fromCharCode(hdr[156]);
+            let name = readStr(hdr, 0, 100);
+            const prefix = readStr(hdr, 345, 155);
+            if (prefix) name = prefix + "/" + name;
+            let linkname = readStr(hdr, 157, 100);
+            const mode = parseNum(hdr, 100, 8);
+            let fsize = parseNum(hdr, 124, 12);
+            const pad = (512 - (fsize % 512)) % 512;
+            if (tf === "x" || tf === "g" || tf === "L" || tf === "K") {
+              const data = Buffer.alloc(fsize);
+              if (readExact(fd, data, fsize) !== fsize) die("truncated tar ext data in " + p);
+              if (pad > 0) readExact(fd, scratch, pad);
+              if (tf === "x") pax = Object.assign(pax || {}, parsePax(data));
+              else if (tf === "L") gnuName = data.toString("utf8").replace(/\0+$/, "");
+              else if (tf === "K") gnuLink = data.toString("utf8").replace(/\0+$/, "");
+              continue;
+            }
+            if (pax) {
+              if (pax.path !== undefined) name = pax.path;
+              if (pax.linkpath !== undefined) linkname = pax.linkpath;
+              if (pax.size !== undefined) fsize = Number(pax.size);
+              pax = null;
+            }
+            if (gnuName !== null) { name = gnuName; gnuName = null; }
+            if (gnuLink !== null) { linkname = gnuLink; gnuLink = null; }
+            const dataPad = (512 - (fsize % 512)) % 512;
+            const relRaw = name.replace(/^(?:\.\/)+/, "");
+            if (tf === "5" || !relRaw || relRaw === "." || relRaw.endsWith("/")) {
+              let rem = fsize + dataPad;
+              while (rem > 0) {
+                const chunk = Math.min(rem, scratch.length);
+                if (readExact(fd, scratch, chunk) !== chunk) die("truncated tar skip in " + p);
+                rem -= chunk;
+              }
+              continue;
+            }
+            let rel = relRaw;
+            if (k.startsWith("macos-")) {
+              const slash = relRaw.indexOf("/");
+              if (slash <= 0) die("unexpected top-level macOS archive entry in " + p + ": " + relRaw);
+              const head = relRaw.slice(0, slash);
+              if (!head.endsWith(".app")) die("unexpected macOS bundle root in " + p + ": " + head);
+              if (macRoot === null) macRoot = head;
+              else if (macRoot !== head) die("multiple macOS .app roots in " + p + ": " + macRoot + " vs " + head);
+              rel = relRaw.slice(slash + 1);
+            }
+            if (manifest.has(rel)) die("duplicate tar entry in " + p + ": " + rel);
+            if (tf === "2") {
+              manifest.set(rel, { kind: "symlink", target: linkname });
+              if (fsize + dataPad > 0) {
+                let rem = fsize + dataPad;
+                while (rem > 0) {
+                  const chunk = Math.min(rem, scratch.length);
+                  if (readExact(fd, scratch, chunk) !== chunk) die("truncated tar symlink skip in " + p);
+                  rem -= chunk;
+                }
+              }
+            } else if (tf === "0" || tf === "\0") {
+              const h = createHash("sha256");
+              let rem = fsize;
+              while (rem > 0) {
+                const chunk = Math.min(rem, scratch.length);
+                if (readExact(fd, scratch, chunk) !== chunk) die("truncated tar file data in " + p);
+                h.update(scratch.subarray(0, chunk));
+                rem -= chunk;
+              }
+              if (dataPad > 0 && readExact(fd, scratch, dataPad) !== dataPad) die("truncated tar padding in " + p);
+              manifest.set(rel, { kind: "file", size: fsize, sha256: h.digest("hex"), exec: (mode & 0o111) !== 0 });
+            } else {
+              die("unsupported tar entry type '" + tf + "' in " + p + ": " + relRaw);
+            }
           }
+        } finally {
+          fs.closeSync(fd);
+          fs.rmSync(tmp, { force: true });
         }
-        out.sort();
-        if (out.length === 0) die("empty target archive " + p);
-        for (let i = 1; i < out.length; i++) if (out[i] === out[i - 1]) die("duplicate tar entry in " + p + ": " + out[i]);
-        return (tarFilesCache[k] = out);
+        if (manifest.size === 0) die("empty target archive " + p);
+        return (tarManifestCache[k] = manifest);
       };
+      const verRe = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
       const entries = JSON.parse(fs.readFileSync(pjson, "utf8"));
       if (!Array.isArray(entries)) die("patches.json must be a JSON array");
       const out = {}, files = [], seen = new Set();
       for (const e of entries) {
         const { target_key: k, file: fn, from_version: fver, from_sha256: fsha, to_sha256: tsha, size: sz, sha256: psha } = e;
         if (!zstInfo[k] || !/^[A-Za-z0-9._-]+\.ocpatch$/.test(fn)) die("bad patch entry " + k + "/" + fn);
+        if (typeof fver !== "string" || !verRe.test(fver) || fver === ver) die("invalid from_version in " + fn + ": " + String(fver));
         const [zsize, zsha, zpath] = zstInfo[k];
         if (tsha !== zsha || fsha === zsha || !/^[0-9a-f]{64}$/.test(fsha) || !/^[0-9a-f]{64}$/.test(psha)) die("digest mismatch " + fn);
         if (seen.has(k + ":" + fsha)) die("duplicate patch " + k + "/" + fsha);
@@ -329,18 +440,31 @@ cmd_publish() {
         const hdr = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buf.subarray(12, 12 + hlen)));
         if (hdr.format !== "ocpatch-v1" || hdr.from_sha256 !== fsha || hdr.to_sha256 !== zsha) die("header mismatch " + fn);
         if (!Array.isArray(hdr.entries) || hdr.entries.length === 0) die("empty patch entries " + fn);
-        const pFiles = [];
+        const targetManifest = tarManifestFor(k, zpath);
+        const seenPatchPaths = new Set();
         for (const ent of hdr.entries) {
           if (!ent || typeof ent !== "object" || typeof ent.path !== "string" || !ent.path || ent.path.startsWith("/") || ent.path.endsWith("/") || ent.path.includes("\\") || ent.path.split("/").some((seg) => !seg || seg === "." || seg === "..")) {
             die("invalid patch entry path in " + fn);
           }
-          pFiles.push(ent.path);
+          if (seenPatchPaths.has(ent.path)) die("duplicate patch entry path in " + fn + ": " + ent.path);
+          seenPatchPaths.add(ent.path);
+          const expected = targetManifest.get(ent.path);
+          if (!expected) die("patch entry not in signed target archive for " + fn + ": " + ent.path);
+          if (ent.op === "symlink") {
+            if (expected.kind !== "symlink" || typeof ent.target !== "string" || ent.target !== expected.target) {
+              die("patch symlink mismatch for " + fn + ": " + ent.path);
+            }
+          } else if (ent.op === "copy" || ent.op === "patch" || ent.op === "replace") {
+            const entMode = typeof ent.mode === "number" ? ent.mode : 0o644;
+            if (expected.kind !== "file" || ent.size !== expected.size || ent.sha256 !== expected.sha256 || ((entMode & 0o111) !== 0) !== expected.exec) {
+              die("patch file hash/size/mode mismatch for " + fn + ": " + ent.path);
+            }
+          } else {
+            die("unsupported patch entry op in " + fn + ": " + String(ent.op));
+          }
         }
-        pFiles.sort();
-        for (let i = 1; i < pFiles.length; i++) if (pFiles[i] === pFiles[i - 1]) die("duplicate patch entry path in " + fn + ": " + pFiles[i]);
-        const tFiles = tarFilesFor(k, zpath);
-        if (pFiles.length !== tFiles.length || pFiles.some((x, i) => x !== tFiles[i])) {
-          die("patch file list mismatch for " + fn + " (patch=" + pFiles.length + ", target=" + tFiles.length + ")");
+        if (seenPatchPaths.size !== targetManifest.size) {
+          die("patch file count mismatch for " + fn + " (patch=" + seenPatchPaths.size + ", target=" + targetManifest.size + ")");
         }
         if (createHash("sha256").update(buf).digest("hex") !== psha) die("sha256 mismatch " + fn);
         (out[k] ||= []).push({ format: "ocpatch-v1", from_version: fver, from_sha256: fsha, url: "https://opencode.ai/files/bin/" + ver + "/" + fn, size: sz, sha256: psha });
@@ -414,6 +538,15 @@ NODE_EOF
     --argjson lin "$(feed_manifest "$rollout_percent" "$date_str" "$lin_x64_app" "$lin_x64_deb" "$lin_x64_rpm")" \
     --argjson larm "$(feed_manifest "$rollout_percent" "$date_str" "$lin_arm64_app" "$lin_arm64_deb" "$lin_arm64_rpm")" \
     '{"desktop.yml": $win, "desktop-mac.yml": $mac, "desktop-linux.yml": $lin, "desktop-linux-arm64.yml": $larm}' > "$work/manifests.json"
+
+  # Re-read the live feed immediately before publish_update so a concurrent revoke-desktop is never overwritten.
+  local live_recheck="$work/live-recheck.json" recheck_kind recheck_rev
+  recheck_kind=$(read_desktop_feed "$feed_url" "$live_recheck" "$wire_channel" "$OPENCODE_VERSION")
+  if [ "$recheck_kind" != empty ]; then
+    recheck_rev=$(jq -c '[(.metadata.revoked_versions // []), (.metadata.revokedVersions // []), (.revoked_versions // []), (.revokedVersions // [])] | add | unique' "$live_recheck" | tr -d '\r')
+    [ "$(tr -d '\r\n' < "$work/revoked.json")" = "$recheck_rev" ] ||
+      die "Live desktop revoked_versions changed during publish; aborting to preserve concurrent revoke"
+  fi
 
   notes_url="https://github.com/anomalyco/opencode"
   [ "$OPENCODE_CHANNEL" != latest ] || notes_url="https://github.com/anomalyco/opencode/releases/tag/v$OPENCODE_VERSION"

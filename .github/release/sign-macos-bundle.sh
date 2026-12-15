@@ -17,8 +17,17 @@ fi
 
 if [ "${1:-}" = --sign-engines ]; then
   arch=${2:?} in=${3:?} out=${4:?}
+  if [ "${BROWSER_CEF:-false}" = true ] || [ "${BROWSER_ENGINE:-false}" = true ]; then
+    [[ "${CEF_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Invalid CEF_VERSION: ${CEF_VERSION:-}"
+  fi
+  if [ "${BROWSER_ENGINE:-false}" = true ]; then
+    [[ "${BROWSER_VERSION:-}" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || die "Invalid BROWSER_VERSION: ${BROWSER_VERSION:-}"
+  fi
+  if [ "${OFFICE_ENGINE:-false}" = true ]; then
+    [[ "${OFFICE_VERSION:-}" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || die "Invalid OFFICE_VERSION: ${OFFICE_VERSION:-}"
+  fi
   mkdir -p "$out"
-  cef_zip="$out/OpenCode-Browser-CEF-$CEF_VERSION-macos-$arch.zip"
+  cef_zip="$out/OpenCode-Browser-CEF-${CEF_VERSION:-}-macos-$arch.zip"
   if [ "${BROWSER_CEF:-false}" = true ]; then
     bash "$0" --input "$in/unsigned-browser-cef-macos-$arch.zip" --bundle "Chromium Embedded Framework.framework" \
       --arch "$arch" --out "$cef_zip" --macho-allowlist "$(printf '%s\n' 'Chromium Embedded Framework' 'Libraries/libcef_sandbox.dylib')"
@@ -50,15 +59,18 @@ fi
 
 if [ "${1:-}" = --sign-desktop-all ]; then
   in_root=${2:?} out_arm64=${3:?} out_x64=${4:?} cli_dir=${5:-}
-  command -v zstd > /dev/null || brew install zstd
+  command -v zstd > /dev/null || die "zstd is required on PATH"
+  [[ "${OPENCODE_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || die "Invalid OPENCODE_VERSION: ${OPENCODE_VERSION:-}"
+  cli_version=${CLI_VERSION:-$OPENCODE_VERSION}
+  [[ "$cli_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || die "Invalid CLI_VERSION: $cli_version"
   cli_arm64="" cli_x64=""
   if [ -n "$cli_dir" ]; then
-    cli_arm64="$cli_dir/opencode-cli-darwin-arm64-$OPENCODE_VERSION.tgz"
-    cli_x64="$cli_dir/opencode-cli-darwin-x64-baseline-$OPENCODE_VERSION.tgz"
+    cli_arm64="$cli_dir/opencode-cli-darwin-arm64-$cli_version.tgz"
+    cli_x64="$cli_dir/opencode-cli-darwin-x64-baseline-$cli_version.tgz"
   fi
-  bash "$0" --sign-desktop arm64 "$in_root/build-desktop-macos-arm64" "$out_arm64" "$cli_arm64" &
+  CLI_VERSION="$cli_version" bash "$0" --sign-desktop arm64 "$in_root/build-desktop-macos-arm64" "$out_arm64" "$cli_arm64" &
   pid_arm64=$!
-  bash "$0" --sign-desktop x64 "$in_root/build-desktop-macos-x64" "$out_x64" "$cli_x64" &
+  CLI_VERSION="$cli_version" bash "$0" --sign-desktop x64 "$in_root/build-desktop-macos-x64" "$out_x64" "$cli_x64" &
   pid_x64=$!
   rc=0
   wait "$pid_arm64" || rc=$?
@@ -68,6 +80,10 @@ fi
 
 if [ "${1:-}" = --sign-desktop ]; then
   arch=${2:?} in=${3:?} out=${4:?} cli_tgz=${5:-}
+  command -v zstd > /dev/null || die "zstd is required on PATH"
+  [[ "${OPENCODE_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || die "Invalid OPENCODE_VERSION: ${OPENCODE_VERSION:-}"
+  cli_version=${CLI_VERSION:-$OPENCODE_VERSION}
+  [[ "$cli_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || die "Invalid CLI_VERSION: $cli_version"
   mkdir -p "$out"
   if [ "${OPENCODE_CHANNEL:-dev}" = latest ]; then
     app_name="OpenCode" bundle_id="ai.opencode.desktop"
@@ -85,9 +101,8 @@ if [ "${1:-}" = --sign-desktop ]; then
       'Contents/Frameworks/Squirrel.framework/Versions/A/Squirrel' \
       'Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt')
   fi
-  command -v zstd > /dev/null || brew install zstd
   extra_args=()
-  [ -z "$cli_tgz" ] || extra_args+=(--inject-cli-tgz "$cli_tgz")
+  [ -z "$cli_tgz" ] || extra_args+=(--inject-cli-tgz "$cli_tgz" --cli-version "$cli_version")
   bash "$0" --input "$in/unsigned-desktop-macos-$arch.zip" --bundle "$app_name.app" \
     --arch "$arch" --bundle-id "$bundle_id" --executable "$app_name" --version "$OPENCODE_VERSION" \
     --entitlements "$release_dir/entitlements/desktop.plist" \
@@ -100,7 +115,7 @@ if [ "${1:-}" = --sign-desktop ]; then
 fi
 
 input="" bundle="" arch="" out="" tar_zst_out="" dmg_out="" bundle_id="" executable="" version="" entitlements="" cli_entitlements=""
-embed_framework="" split_wrapper_out="" macho_allowlist="" inject_cli_tgz=""
+embed_framework="" split_wrapper_out="" macho_allowlist="" inject_cli_tgz="" cli_version=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --input) input=$2; shift 2 ;;
@@ -118,6 +133,7 @@ while [ $# -gt 0 ]; do
     --split-wrapper-out) split_wrapper_out=$2; shift 2 ;;
     --macho-allowlist) macho_allowlist=$2; shift 2 ;;
     --inject-cli-tgz) inject_cli_tgz=$2; shift 2 ;;
+    --cli-version) cli_version=$2; shift 2 ;;
     *) die "Unknown sign-macos-bundle.sh option: $1" ;;
   esac
 done
@@ -137,28 +153,78 @@ with zipfile.ZipFile(zpath) as zf:
     infos = zf.infolist()
     if not infos:
         sys.exit("empty zip")
+    seen = set()
+    all_norms = []
+    symlinks = {}
     for info in infos:
         fn = info.filename
-        if fn.startswith("__MACOSX/") or fn == "__MACOSX":
-            continue
-        if "\\" in fn or fn.startswith("/"):
+        if "\\" in fn or "\x00" in fn or fn.startswith("/"):
             sys.exit(f"unsafe path: {fn}")
         norm = fn.rstrip("/")
         parts = norm.split("/")
         if any(p in ("", ".", "..") for p in parts):
             sys.exit(f"unsafe segment: {fn}")
+        if norm in seen:
+            sys.exit(f"duplicate entry: {fn}")
+        seen.add(norm)
+        ftype = (info.external_attr >> 16) & 0o170000
+        if fn.startswith("__MACOSX/") or fn == "__MACOSX":
+            if ftype not in (0, 0o100000, 0o040000):
+                sys.exit(f"disallowed __MACOSX entry type {oct(ftype)}: {fn}")
+            continue
         if norm != root and not norm.startswith(root + "/"):
             sys.exit(f"outside bundle root '{root}': {fn}")
-        ftype = (info.external_attr >> 16) & 0o170000
         if ftype not in (0, 0o100000, 0o040000, 0o120000):
             sys.exit(f"disallowed file type {oct(ftype)}: {fn}")
+        all_norms.append(norm)
         if ftype == 0o120000:
             target = zf.read(info).decode("utf-8", "strict")
-            if target.startswith("/") or ".framework/" not in norm + "/":
-                sys.exit(f"disallowed symlink: {fn} -> {target}")
-            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(norm), target))
-            if resolved != root and not resolved.startswith(root + "/"):
-                sys.exit(f"escaping symlink: {fn} -> {target}")
+            if not target or target.startswith("/") or "\\" in target or "\x00" in target:
+                sys.exit(f"disallowed symlink target: {fn} -> {target}")
+            if ".framework/" not in norm:
+                sys.exit(f"disallowed symlink outside framework: {fn} -> {target}")
+            symlinks[norm] = target
+
+    # Reject any entry nested under a symlink entry (prevents ditto writing through an extracted symlink).
+    for norm in all_norms:
+        cur = posixpath.dirname(norm)
+        while cur and cur != ".":
+            if cur in symlinks:
+                sys.exit(f"entry traverses symlink '{cur}': {norm}")
+            nxt = posixpath.dirname(cur)
+            if nxt == cur:
+                break
+            cur = nxt
+
+    # Resolve every symlink target component-by-component against archive symlinks; every step must stay
+    # inside the symlink's own .framework directory.
+    for link_path, target in symlinks.items():
+        fw_idx = link_path.rfind(".framework/")
+        fw_root = link_path[:fw_idx + len(".framework")]
+        fw_parts = fw_root.split("/")
+        cur_parts = posixpath.dirname(link_path).split("/")
+        pending = list(reversed(target.split("/")))
+        hops = 0
+        while pending:
+            seg = pending.pop()
+            if seg in ("", "."):
+                continue
+            if seg == "..":
+                if len(cur_parts) <= len(fw_parts):
+                    sys.exit(f"escaping symlink: {link_path} -> {target}")
+                cur_parts.pop()
+            else:
+                cur_parts.append(seg)
+                joined = "/".join(cur_parts)
+                if joined in symlinks:
+                    hops += 1
+                    if hops > 16:
+                        sys.exit(f"symlink cycle/depth exceeded: {link_path} -> {target}")
+                    cur_parts.pop()
+                    for part in reversed(symlinks[joined].split("/")):
+                        pending.append(part)
+            if len(cur_parts) < len(fw_parts) or cur_parts[:len(fw_parts)] != fw_parts:
+                sys.exit(f"escaping symlink: {link_path} -> {target}")
 PY
 }
 
@@ -221,15 +287,53 @@ if [ -n "$inject_cli_tgz" ]; then
   [ -f "$inject_cli_tgz" ] || die "Missing --inject-cli-tgz archive: $inject_cli_tgz"
   [ ! -e "$target/Contents/Resources/opencode-cli" ] ||
     die "Bundle already contains Contents/Resources/opencode-cli when injecting CLI"
+  stamp_cli_ver=${cli_version:-${CLI_VERSION:-$OPENCODE_VERSION}}
+  [[ "$stamp_cli_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || die "Invalid CLI version: $stamp_cli_ver"
+  /usr/bin/tar -tvzf "$inject_cli_tgz" > "$work/cli.tv" || die "Failed to inspect CLI tarball metadata: $inject_cli_tgz"
+  /usr/bin/tar -tzf "$inject_cli_tgz" > "$work/cli.t" || die "Failed to list CLI tarball paths: $inject_cli_tgz"
+  cli_tv_n=$(wc -l < "$work/cli.tv" | tr -d ' ')
+  cli_t_n=$(wc -l < "$work/cli.t" | tr -d ' ')
+  [ "$cli_t_n" -gt 0 ] && [ "$cli_t_n" -eq "$cli_tv_n" ] || die "Invalid or empty CLI tarball: $inject_cli_tgz"
+  : > "$work/cli.seen"
+  cli_matches=0
+  while IFS= read -r cli_meta <&3 && IFS= read -r cli_path <&4; do
+    cli_type=${cli_meta:0:1}
+    case "$cli_type" in
+      -|d) ;;
+      *) die "Disallowed tar entry type '$cli_type' in $inject_cli_tgz: $cli_path" ;;
+    esac
+    case "$cli_path" in
+      /*|\\*|*\\*|*$'\r'*) die "Unsafe tar path in $inject_cli_tgz: $cli_path" ;;
+    esac
+    cli_norm=${cli_path%/}
+    case "$cli_norm" in
+      package|package/*) ;;
+      *) die "Tar entry outside package/ in $inject_cli_tgz: $cli_path" ;;
+    esac
+    case "/$cli_norm/" in
+      *//*|*/./*|*/../*) die "Unsafe tar path segment in $inject_cli_tgz: $cli_path" ;;
+    esac
+    case "$cli_norm" in
+      package/bin/opencode/*) die "Disallowed prefix-matching tar entry in $inject_cli_tgz: $cli_path" ;;
+      package/bin/opencode)
+        [ "$cli_type" = "-" ] || die "package/bin/opencode is not a regular file in $inject_cli_tgz"
+        cli_matches=$((cli_matches + 1))
+        ;;
+    esac
+    printf '%s\n' "$cli_norm" >> "$work/cli.seen"
+  done 3<"$work/cli.tv" 4<"$work/cli.t"
+  [ "$cli_matches" -eq 1 ] || die "Expected exactly 1 package/bin/opencode entry in $inject_cli_tgz (found $cli_matches)"
+  [ "$(LC_ALL=C sort -u "$work/cli.seen" | wc -l | tr -d ' ')" -eq "$cli_t_n" ] ||
+    die "Duplicate entry path in CLI tarball: $inject_cli_tgz"
   mkdir -p "$target/Contents/Resources"
-  /usr/bin/tar -xzOf "$inject_cli_tgz" package/bin/opencode > "$work/opencode-cli"
+  /usr/bin/tar -xzqOf "$inject_cli_tgz" package/bin/opencode > "$work/opencode-cli"
   [ -s "$work/opencode-cli" ] || die "Empty opencode binary in $inject_cli_tgz"
   chmod 0755 "$work/opencode-cli"
   file -b "$work/opencode-cli" | grep -q '^Mach-O' || die "Injected CLI is not a Mach-O binary"
   cli_cpu=$(lipo -archs "$work/opencode-cli")
   [ "$cli_cpu" = "$expected_cpu" ] || die "Injected CLI arch '$cli_cpu', expected '$expected_cpu'"
   mv "$work/opencode-cli" "$target/Contents/Resources/opencode-cli"
-  printf '%s\n' "$OPENCODE_VERSION" > "$target/Contents/Resources/opencode-cli.version"
+  printf '%s\n' "$stamp_cli_ver" > "$target/Contents/Resources/opencode-cli.version"
 fi
 
 if [ "$bundle" = "OpenCode Browser Engine.app" ]; then
