@@ -2,11 +2,11 @@
 # publish-github-release.sh <dir>...: attaches the CLI archives and desktop builds in the given artifact dirs, plus
 # a SHA256SUMS, to the v<version> GitHub release with OPENCODE_RELEASE_NOTES. Immutable releases lock assets once
 # published, so they go to a draft first. Re-running against an already-published immutable release verifies every
-# staged asset filename and exact byte size (including SHA256SUMS) against .assets and exits 0 only on an exact match.
+# staged asset filename, exact byte size, and byte-for-byte SHA256SUMS parity against the published release.
 . "$(dirname "$0")/lib.sh"
 
 assets=$(mktemp -d)
-trap 'rm -rf "$assets" "$assets.md"' EXIT
+trap 'rm -rf "$assets" "$assets.md" "$assets.err" "$assets.remote"' EXIT
 for dir in "$@"; do
   find "$dir" -maxdepth 1 -type f \( -name 'opencode-*.zip' -o -name 'opencode-*.tar.gz' -o -name 'opencode-desktop-*' \) \
     ! -name '*.tgz' ! -name '*.app.tar' ! -name '*.tar.zst' ! -name '*.ocpatch' -exec cp {} "$assets/" \;
@@ -20,7 +20,9 @@ tag="v$OPENCODE_VERSION"
 latest=false
 if [ "$OPENCODE_CHANNEL" = latest ]; then latest=true; fi
 
-if release_json=$(gh release view "$tag" --json isDraft,assets 2>/dev/null); then
+view_rc=0
+release_json=$(gh release view "$tag" --json isDraft,assets 2>"$assets.err") || view_rc=$?
+if [ "$view_rc" = 0 ]; then
   is_draft=$(jq -er 'if (.isDraft | type) == "boolean" then (.isDraft | tostring) else error("missing isDraft") end' <<< "$release_json" | tr -d '\r') ||
     die "Could not parse release state for $tag"
   if [ "$is_draft" = false ]; then
@@ -47,11 +49,22 @@ if release_json=$(gh release view "$tag" --json isDraft,assets 2>/dev/null); the
       end
     ' <<< "$release_json" | tr -d '\r') || die "Could not verify assets on published release $tag"
     [ -z "$mismatch" ] || die "Published immutable GitHub release $tag does not match staged assets: $mismatch"
-    echo "already published immutable GitHub release $tag (all assets verified)"
+    remote_dir="$assets.remote"
+    mkdir -p "$remote_dir"
+    gh release download "$tag" --pattern SHA256SUMS --dir "$remote_dir" ||
+      die "Could not download published SHA256SUMS for $tag"
+    [ -f "$remote_dir/SHA256SUMS" ] && cmp -s "$assets/SHA256SUMS" "$remote_dir/SHA256SUMS" ||
+      die "Published SHA256SUMS for $tag does not match staged assets"
+    echo "already published immutable GitHub release $tag (all assets and SHA256SUMS verified)"
     exit 0
   fi
 else
-  gh release create "$tag" --draft --verify-tag --latest=false --title "$tag" --notes-file "$assets.md"
+  view_err=$(cat "$assets.err" 2>/dev/null || true)
+  if (shopt -s nocasematch; [[ "$view_err $release_json" == *"release not found"* || "$view_err $release_json" == *"http 404"* ]]); then
+    gh release create "$tag" --draft --verify-tag --latest=false --title "$tag" --notes-file "$assets.md"
+  else
+    die "Could not inspect GitHub release $tag (exit $view_rc): ${view_err:-$release_json}"
+  fi
 fi
 gh release upload "$tag" "$assets"/* --clobber
 gh release edit "$tag" --draft=false --latest="$latest"
