@@ -17,6 +17,15 @@ export function DialogMessage(props: {
   const message = createMemo(() => sync.data.message[props.sessionID]?.find((x) => x.id === props.messageID))
   const route = useRoute()
   const clipboard = useClipboard()
+  // The rule the session view uses for its QUEUED label: a user message after the answer still being written.
+  const queued = createMemo(() => {
+    const messages = sync.data.message[props.sessionID] ?? []
+    const completed = messages.findLastIndex((message) => message.role === "assistant" && message.time.completed)
+    const pending = messages.findLastIndex(
+      (message, index) => index > completed && message.role === "assistant" && !message.time.completed,
+    )
+    return pending !== -1 && messages.findIndex((message) => message.id === props.messageID) > pending
+  })
 
   return (
     <DialogSelect
@@ -25,15 +34,18 @@ export function DialogMessage(props: {
         {
           title: "Revert",
           value: "session.revert",
-          description: "undo messages and file changes",
+          description: queued() ? "take it out of the queue, back into the prompt" : "undo messages and file changes",
           onSelect: (dialog) => {
             const msg = message()
             if (!msg) return
 
-            void sdk.client.session.revert({
-              sessionID: props.sessionID,
-              messageID: msg.id,
-            })
+            // A queued message is taken back unsent, as in Codex and Claude Code: the running turn goes on.
+            if (queued()) void sdk.client.session.deleteMessage({ sessionID: props.sessionID, messageID: msg.id })
+            else
+              void sdk.client.session.revert({
+                sessionID: props.sessionID,
+                messageID: msg.id,
+              })
 
             if (props.setPrompt) {
               const parts = sync.data.part[msg.id]

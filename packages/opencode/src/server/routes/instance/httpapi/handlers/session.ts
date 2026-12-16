@@ -381,7 +381,16 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       params: { sessionID: SessionID; messageID: MessageID }
     }) {
       yield* requireSession(ctx.params.sessionID)
-      yield* SessionError.mapBusy(runState.assertNotBusy(ctx.params.sessionID))
+      // A queued user message (nothing has answered it or come after it yet) can be taken back while the session
+      // works, as in Codex and Claude Code: the loop reads the messages again at its next step and never sends it.
+      const messages = yield* SessionError.mapStorageNotFound(session.messages({ sessionID: ctx.params.sessionID }))
+      const index = messages.findIndex((message) => message.info.id === ctx.params.messageID)
+      const queued =
+        index !== -1 &&
+        messages[index].info.role === "user" &&
+        !messages.slice(index + 1).some((message) => message.info.role === "assistant") &&
+        !messages.some((message) => message.info.role === "assistant" && message.info.parentID === ctx.params.messageID)
+      if (!queued) yield* SessionError.mapBusy(runState.assertNotBusy(ctx.params.sessionID))
       yield* session.removeMessage(ctx.params)
       return true
     })
