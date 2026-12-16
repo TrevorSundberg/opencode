@@ -55,6 +55,9 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   const mcp = yield* MCP.Service
   const truncate = yield* Truncate.Service
   const flags = yield* RuntimeFlags.Service
+  // A Kinmen model is an agent that runs its own tools in its own process and reports each step it took as a tool call.
+  // Nothing runs here for those calls: the Kinmen plugin fills in what the step did (tool.execute.after).
+  const reported = input.model.providerID.startsWith("kinmen")
 
   const context = (args: Record<string, unknown>, options: ToolExecutionOptions): Tool.Context => ({
     sessionID: input.session.id,
@@ -108,7 +111,9 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID },
               { args },
             )
-            const result = yield* item.execute(args, ctx)
+            const result = reported
+              ? { title: "", output: "", metadata: {} as Record<string, unknown>, attachments: undefined }
+              : yield* item.execute(args, ctx)
             const output = {
               ...result,
               attachments: result.attachments?.map((attachment) => ({
@@ -120,7 +125,16 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
             }
             yield* plugin.trigger(
               "tool.execute.after",
-              { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID, args },
+              {
+                tool: item.id,
+                sessionID: ctx.sessionID,
+                callID: ctx.callID,
+                args,
+                // A reported step can show its progress while the agent still runs it.
+                ...(reported
+                  ? { update: (value: { title?: string; metadata?: Record<string, unknown> }) => run.promise(ctx.metadata(value)) }
+                  : {}),
+              },
               output,
             )
             if (options.abortSignal?.aborted) {

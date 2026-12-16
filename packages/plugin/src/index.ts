@@ -272,7 +272,14 @@ export interface Hooks {
     output: { env: Record<string, string> },
   ) => Promise<void>
   "tool.execute.after"?: (
-    input: { tool: string; sessionID: string; callID: string; args: any },
+    input: {
+      tool: string
+      sessionID: string
+      callID: string
+      args: any
+      /** For a step a Kinmen model reported: shows the step's progress while its agent still runs it. */
+      update?: (value: { title?: string; metadata?: Record<string, unknown> }) => Promise<void>
+    },
     output: {
       title: string
       output: string
