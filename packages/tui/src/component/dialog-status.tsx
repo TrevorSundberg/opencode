@@ -4,6 +4,8 @@ import path from "path"
 import { useTheme } from "../context/theme"
 import { useDialog } from "../ui/dialog"
 import { useSync } from "../context/sync"
+import { useRoute } from "../context/route"
+import { usePluginRuntime } from "../plugin/runtime"
 import { For, Match, Switch, Show, createMemo } from "solid-js"
 
 export type DialogStatusProps = {}
@@ -12,6 +14,9 @@ export function DialogStatus() {
   const sync = useSync()
   const { theme } = useTheme()
   const dialog = useDialog()
+  const route = useRoute()
+  const pluginRuntime = usePluginRuntime()
+  const sessionID = createMemo(() => (route.data.type === "session" ? route.data.sessionID : undefined))
 
   const enabledFormatters = createMemo(() => sync.data.formatter.filter((f) => f.enabled))
 
@@ -51,6 +56,7 @@ export function DialogStatus() {
           esc
         </text>
       </box>
+      <pluginRuntime.Slot name="status_content" session_id={sessionID()} />
       <Show when={Object.keys(sync.data.mcp).length > 0} fallback={<text fg={theme.text}>No MCP Servers</text>}>
         <box>
           <text fg={theme.text}>{Object.keys(sync.data.mcp).length} MCP Servers</text>

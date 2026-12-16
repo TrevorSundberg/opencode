@@ -483,6 +483,10 @@ export type TuiHostSlotMap = {
   sidebar_footer: {
     session_id: string
   }
+  /** Above the servers in the status dialog. session_id is the open session, if one is open. */
+  status_content: {
+    session_id?: string
+  }
 }
 
 export type TuiSlotMap<Slots extends Record<string, object> = {}> = TuiHostSlotMap & Slots
