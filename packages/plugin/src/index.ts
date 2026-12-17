@@ -261,7 +261,11 @@ export interface Hooks {
   "permission.ask"?: (input: Permission, output: { status: "ask" | "deny" | "allow" }) => Promise<void>
   "command.execute.before"?: (
     input: { command: string; sessionID: string; arguments: string },
-    output: { parts: Part[] },
+    output: {
+      parts: Part[]
+      /** Set to true after answering a control command to skip prompt admission. Older hosts omit this field. */
+      handled?: boolean
+    },
   ) => Promise<void>
   "tool.execute.before"?: (
     input: { tool: string; sessionID: string; callID: string },

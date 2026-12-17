@@ -1457,11 +1457,27 @@ const layer = Layer.effect(
           : yield* currentModel(input.sessionID)
         : taskModel
 
-      yield* plugin.trigger(
+      const command = yield* plugin.trigger(
         "command.execute.before",
         { command: input.command, sessionID: input.sessionID, arguments: input.arguments },
-        { parts },
+        { parts, handled: false },
       )
+
+      // A plugin already answered this command. Acknowledge the HTTP request without
+      // appending a user message, waking the prompt loop or disturbing a running turn.
+      if (command.handled) {
+        return {
+          info: {
+            id: input.messageID ?? MessageID.ascending(),
+            sessionID: input.sessionID,
+            time: { created: Date.now() },
+            role: "user",
+            agent: userAgent,
+            model: userModel,
+          },
+          parts: [],
+        } satisfies SessionV1.WithParts
+      }
 
       const result = yield* prompt({
         sessionID: input.sessionID,

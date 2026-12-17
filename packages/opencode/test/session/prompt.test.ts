@@ -1811,6 +1811,38 @@ it.instance(
   10_000,
 )
 
+it.instance(
+  "a plugin can handle a control command without queuing a message or running the model",
+  () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig((url) => ({
+        ...providerCfg(url),
+        command: { goal: { template: "/goal $ARGUMENTS" } },
+      }))
+      const { prompt, chat, sessions } = yield* boot()
+      const plugin = yield* Plugin.Service
+      const hooks = yield* plugin.list()
+      hooks.push({
+        "command.execute.before": async (input, output) => {
+          if (input.command === "goal" && input.arguments === "clear") output.handled = true
+        },
+      })
+
+      yield* llm.text("done")
+      const result = yield* prompt.command({ sessionID: chat.id, command: "goal", arguments: "clear" })
+      expect(result.info.sessionID).toBe(chat.id)
+      expect(result.parts).toHaveLength(0)
+      expect(yield* sessions.messages({ sessionID: chat.id })).toHaveLength(0)
+      expect(yield* llm.inputs).toHaveLength(0)
+
+      const ordinary = yield* prompt.command({ sessionID: chat.id, command: "goal", arguments: "ship it" })
+      expect(ordinary.info.role).toBe("assistant")
+      expect(yield* llm.inputs).toHaveLength(1)
+      expect(yield* sessions.messages({ sessionID: chat.id })).toHaveLength(2)
+    }),
+  30_000,
+)
+
 unix(
   "command ! expansion uses configured shell over env shell",
   () =>
